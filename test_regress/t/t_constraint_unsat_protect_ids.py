@@ -10,6 +10,8 @@
 import vltest_bootstrap
 
 test.scenarios('simulator')
+# Tests the SMT back-end's unsat core report specifically
+test.verilator_flags3 += ['--solver-smt']
 test.top_filename = "t/t_constraint_unsat.v"
 
 if not test.have_solver:
