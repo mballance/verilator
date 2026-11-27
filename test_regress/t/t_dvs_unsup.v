@@ -279,7 +279,7 @@ endclass
 class Unpacked;
   typedef struct {
     rand bit [3:0] hi;
-    rand bit [3:0] lo;
+    rand bit [3:0] lo[];
   } pair_t;
   rand pair_t p;
   constraint c {p.hi != 0;}

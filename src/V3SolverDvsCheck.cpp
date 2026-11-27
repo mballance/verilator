@@ -25,7 +25,12 @@
 // wider ones read through bit selects at constant positions (packed struct
 // members) and in 'solve before', or fixed-size unpacked arrays of them read
 // element by element, at any index, or reduced (sum etc., with or without
-// 'with', and as 'inside' set members); dynamic arrays and queues of them, or
+// 'with', and as 'inside' set members); unpacked structs whose rand members
+// are such values or unpacked structs (a real one keeps its value), and
+// fixed-size arrays of them, read member by member ('s.m', 'a[i].m', a member
+// read being solved even if not rand), and as a whole in 'solve before' (where
+// a bit select, a member of a packed value, is the value), not in a site part
+// nor as imports; dynamic arrays and queues of them, or
 // of unpacked structs whose rand members are such scalars (read as 'q[i].m',
 // and in 'solve before'), and associative arrays of them with integral keys
 // (read 'a[k]' at a key read before the call), read the same ways or as a
@@ -109,9 +114,23 @@ class DvsCheckVisitor final : public VNVisitorConst {
         const std::string why = dvsRandVarUnsupported(varp);
         if (!why.empty()) unsupported(refp, why);
     }
-    // A random variable or an element of a random array: its variable, else nullptr
+    // The value nodep selects an element or a member of an unpacked struct of: the value
+    // through those selects (not of the elements of a dynamic array or queue)
+    static const AstNode* selBasep(const AstNode* nodep) {
+        while (true) {
+            if (const AstArraySel* const selp = VN_CAST(nodep, ArraySel)) {
+                nodep = selp->fromp();
+            } else if (const AstStructSel* const selp = VN_CAST(nodep, StructSel)) {
+                nodep = selp->fromp();
+            } else {
+                return nodep;
+            }
+        }
+    }
+    // A random variable, or an element or member of one (of unpacked structs): its variable,
+    // else nullptr
     static const AstVarRef* randRefp(const AstNode* nodep) {
-        while (const AstArraySel* const selp = VN_CAST(nodep, ArraySel)) nodep = selp->fromp();
+        nodep = selBasep(nodep);
         const AstVarRef* const refp = VN_CAST(nodep, VarRef);
         return refp && refp->varp()->rand().isRandomizable() ? refp : nullptr;
     }
@@ -125,13 +144,40 @@ class DvsCheckVisitor final : public VNVisitorConst {
     }
     // nodep, a random variable or an element of a random array, read in a constraint; an
     // unpacked array if whole; wider than 64 bits if words (of its 32-bit words)
+    // (or an unpacked struct, in 'solve before')
     void checkRandElement(const AstNodeExpr* nodep, bool whole = false, bool words = false) {
-        const AstNode* basep = nodep;
-        while (const AstArraySel* const selp = VN_CAST(basep, ArraySel)) basep = selp->fromp();
+        const AstNode* const basep = selBasep(nodep);
         const AstMemberRef* const importp = VN_CAST(basep, MemberRef);
         const bool isImport = importp && m_part && dvsIsSlotPath(importp->fromp());
         if (importp && !isImport) {
             unsupported(nodep, otherObject(importp));
+            return;
+        }
+        bool member = false;  // Of an unpacked struct
+        for (const AstNode* selp = nodep; selp != basep;) {
+            member = member || VN_IS(selp, StructSel);
+            selp = VN_IS(selp, StructSel) ? VN_AS(selp, StructSel)->fromp()
+                                          : VN_AS(selp, ArraySel)->fromp();
+        }
+        if (member && (isImport || m_inlinePart)) {
+            // Not in the layout of the part of a class (V3SolverDvsBuild isLayoutVar())
+            unsupported(nodep, isImport ? "member of an unpacked struct of another object in a"
+                                          " constraint"
+                                        : "member of an unpacked struct in randomize() with"
+                                          " {...} on a class with rand class handles, or"
+                                          " extended with constraints");
+            return;
+        }
+        if (dvsUnpackedStructp(nodep->dtypep()) && !words) {
+            unsupported(nodep, "unpacked struct as a whole in a constraint");
+            return;
+        }
+        if (member && !words && !dvsUnpackedStructp(nodep->dtypep())
+            && !nodep->dtypep()->skipRefp()->isIntegralOrPacked()
+            && !VN_IS(nodep->dtypep()->skipRefp(), UnpackArrayDType)) {
+            unsupported(nodep, "member of a struct of type "
+                                   + nodep->dtypep()->skipRefp()->prettyDTypeNameQ()
+                                   + " in a constraint");
             return;
         }
         if (isImport && isDynArray(importp->dtypep())) {
@@ -430,10 +476,14 @@ class DvsCheckVisitor final : public VNVisitorConst {
         }
         for (AstNode* const listp : {nodep->lhssp(), nodep->rhssp()}) {
             for (AstNode* itemp = listp; itemp; itemp = itemp->nextp()) {
-                if (AstStructSel* const selp = VN_CAST(itemp, StructSel)) {
+                // A member of a packed value: the value
+                const AstNode* basep = itemp;
+                while (const AstSel* const selp = VN_CAST(basep, Sel)) basep = selp->fromp();
+                AstStructSel* const selp = VN_CAST(const_cast<AstNode*>(basep), StructSel);
+                if (selp && VN_IS(selp->fromp(), CMethodHard)) {
                     checkField(selp);  // All the elements' member
                 } else {
-                    checkRandVarRef(itemp, "'solve before'", true, true);
+                    checkRandVarRef(basep, "'solve before'", true, true);
                 }
             }
         }
@@ -598,7 +648,11 @@ class DvsCheckVisitor final : public VNVisitorConst {
             return;
         }
         if (AstStructSel* const selp = VN_CAST(nodep, StructSel)) {
-            checkField(selp);
+            if (VN_IS(selp->fromp(), CMethodHard)) {
+                checkField(selp);  // Of an element of a dynamic array or queue
+            } else {
+                checkRandElement(selp);
+            }
             return;
         }
         if (!dvsIsMappable(nodep)) {

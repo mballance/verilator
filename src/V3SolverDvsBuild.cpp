@@ -37,6 +37,12 @@
 //    instead, so they are checked, not solved. One with a rand_mode() bit is
 //    still RAND, constrained to its value before the call (a STATE copy)
 //    while the bit is off, so randomize(args) needs nothing more.
+//    A random unpacked struct is one per element of each of its rand members
+//    (recursively, through unpacked structs and fixed-size arrays of them, one
+//    of type real left out), and of each member the constraints read, rand or
+//    not (as the SMT back-end), in declaration order. Each such member is an
+//    argument of its own (an unpacked array of them, of each element's). They
+//    are not exports of the part of a class (isLayoutVar).
 //  * STATE: each maximal sub-expression that does not depend on a random
 //    variable (AstNodeExpr::user1() clear, as marked by the front end), other
 //    than a constant expression (folded by V3Const), and the constraint_mode()
@@ -168,7 +174,7 @@ bool isDynArray(const AstNodeDType* dtypep) {
 // Whether varp is in the layout of the part of its class (exported)
 bool isLayoutVar(const AstVar* varp) {
     return varp->rand().isRandomizable() && !isDynArray(varp->dtypep())
-           && dvsRandVarUnsupported(varp).empty();
+           && !dvsUnpackedStructp(varp->dtypep()) && dvsRandVarUnsupported(varp).empty();
 }
 
 //######################################################################
@@ -189,6 +195,13 @@ class DvsProblemBuilder final {
         // nullptr
         // or of class handles (an AstVar of their class); or nullptr
         const AstNode* memberp = nullptr;
+        // A member of varp, a value of unpacked structs (or arrays of them): the selects, of
+        // a member or of an element, that reach it from varp
+        struct Step final {
+            const AstMemberDType* memberp;  // The member, or nullptr for an element
+            uint32_t index;  // The index of the element, in storage order
+        };
+        std::vector<Step> path{};
     };
 
     // MEMBERS
@@ -239,6 +252,8 @@ class DvsProblemBuilder final {
     std::vector<DisableSoft> m_disables;  // In the order of the items
     size_t m_nDisables = 0;  // Those of the items added
     std::vector<std::pair<uint32_t, uint32_t>> m_befores;  // 'solve first before second'
+    // Members of unpacked structs that the constraints read of a random variable
+    std::set<const AstMemberDType*> m_readMembers;
     bool m_failed = false;  // An unsupported construct was reported
 
     // METHODS
@@ -283,24 +298,131 @@ class DvsProblemBuilder final {
     uint32_t randVarId(AstVar* varp) {
         const auto pair = m_varIds.emplace(varp, m_varInfos.size());
         if (!pair.second) return pair.first->second;
-        m_args.push_back({varp, false});
         if (m_ownVars) varp->user3(true);
-        const AstNodeDType* elemDTypep = varp->dtypep()->skipRefToEnump();
+        addVars({varp, false}, varp->dtypep(), true, m_site.checkOnly, true);
+        const RandomizeMode mode = {.asUQuad = varp->user1()};
+        if (mode.usesMode && !m_site.checkOnly) m_modeVars.push_back(varp);
+        return pair.first->second;
+    }
+    // The problem variables of arg, a value of dtypep whose members are in a random context
+    // if rand (structMembers()): an argument and its variables per leaf, an element of an
+    // unpacked array of unpacked structs or a member of an unpacked struct being expanded;
+    // their values are those of an enum type if enums
+    void addVars(const Arg& arg, const AstNodeDType* dtypep, bool rand, bool state, bool enums) {
+        const AstNodeDType* const skipp = dtypep->skipRefToEnump();
+        if (const AstUnpackArrayDType* const adtypep = VN_CAST(skipp, UnpackArrayDType)) {
+            if (dvsUnpackedStructp(adtypep)) {
+                for (uint32_t i = 0; i < static_cast<uint32_t>(adtypep->elementsConst()); ++i) {
+                    Arg elemArg = arg;
+                    elemArg.path.push_back({nullptr, i});
+                    addVars(elemArg, adtypep->subDTypep(), rand, state, enums);
+                }
+                return;
+            }
+        }
+        if (const AstStructDType* const structp = dvsUnpackedStructp(skipp)) {
+            for (const std::pair<const AstMemberDType*, bool>& member :
+                 structMembers(structp, rand)) {
+                Arg memberArg = arg;
+                memberArg.path.push_back({member.first, 0});
+                addVars(memberArg, member.first->subDTypep(), member.second, state, enums);
+            }
+            return;
+        }
+        m_args.push_back(arg);
+        const AstNodeDType* elemDTypep = skipp;
         uint32_t count = 1;
         while (const AstUnpackArrayDType* const adtypep = VN_CAST(elemDTypep, UnpackArrayDType)) {
             count *= adtypep->elementsConst();
             elemDTypep = adtypep->subDTypep()->skipRefToEnump();
         }
         for (uint32_t i = 0; i < count; ++i) {
-            const Value var = varValue(newElemVars(elemDTypep, m_site.checkOnly));
+            const Value var = varValue(newElemVars(elemDTypep, state));
             // Its values are constrained once all items are added, outside any foreach
-            if (const AstEnumDType* const enump = VN_CAST(elemDTypep, EnumDType)) {
-                m_enumVars.push_back({var, enump, varp->fileline(), -1});
+            const AstEnumDType* const enump = VN_CAST(elemDTypep, EnumDType);
+            if (enums && enump) m_enumVars.push_back({var, enump, arg.varp->fileline(), -1});
+        }
+    }
+    // The member that selp, a select of a member of an unpacked struct, selects
+    static const AstMemberDType* selMemberp(const AstStructSel* selp) {
+        const AstStructDType* const structp = dvsUnpackedStructp(selp->fromp()->dtypep());
+        UASSERT_OBJ(structp, selp, "Member of a value that is not an unpacked struct");
+        for (const AstMemberDType* memberp = structp->membersp(); memberp;
+             memberp = VN_AS(memberp->nextp(), MemberDType)) {
+            if (memberp->name() == selp->name()) return memberp;
+        }
+        selp->v3fatalSrc("Unknown member of a struct");
+        return nullptr;  // LCOV_EXCL_LINE
+    }
+    // Whether the members of nodep, a random variable or a part of one, are in a random
+    // context: reached through rand members only (IEEE 1800-2023 18.4)
+    static bool isRandPath(const AstNodeExpr* nodep) {
+        while (true) {
+            if (const AstStructSel* const selp = VN_CAST(nodep, StructSel)) {
+                if (!selMemberp(selp)->rand().isRandomizable()) return false;
+                nodep = selp->fromp();
+            } else if (const AstArraySel* const selp = VN_CAST(nodep, ArraySel)) {
+                nodep = selp->fromp();
+            } else {
+                return true;
             }
         }
-        const RandomizeMode mode = {.asUQuad = varp->user1()};
-        if (mode.usesMode && !m_site.checkOnly) m_modeVars.push_back(varp);
-        return pair.first->second;
+    }
+    // The members of structp, an unpacked struct, with problem variables, in order: in a
+    // random context (rand), its rand members, but those of type real; and the members that
+    // the constraints read. Each with whether its own members are in a random context.
+    std::vector<std::pair<const AstMemberDType*, bool>>
+    structMembers(const AstStructDType* structp, bool rand) const {
+        std::vector<std::pair<const AstMemberDType*, bool>> members;
+        for (const AstMemberDType* memberp = structp->membersp(); memberp;
+             memberp = VN_AS(memberp->nextp(), MemberDType)) {
+            const bool randMember = rand && memberp->rand().isRandomizable();
+            const AstNodeDType* leafDTypep = memberp->subDTypep()->skipRefp();
+            while (const AstUnpackArrayDType* const adtypep
+                   = VN_CAST(leafDTypep, UnpackArrayDType)) {
+                leafDTypep = adtypep->subDTypep()->skipRefp();
+            }
+            // Others are reported (dvsRandVarUnsupported, V3SolverDvsCheck)
+            const bool solvable
+                = leafDTypep->isIntegralOrPacked() || dvsUnpackedStructp(leafDTypep);
+            if (m_readMembers.count(memberp) || (randMember && solvable)) {
+                members.emplace_back(memberp, randMember);
+            }
+        }
+        return members;
+    }
+    // Problem variables of a value of dtypep whose members are in a random context if rand:
+    // as elementCount(), each element of unpacked structs those of its structMembers()
+    uint32_t varCount(const AstNodeDType* dtypep, bool rand) const {
+        uint32_t count = 1;
+        for (dtypep = dtypep->skipRefp();
+             const AstUnpackArrayDType* const adtypep = VN_CAST(dtypep, UnpackArrayDType);
+             dtypep = adtypep->subDTypep()->skipRefp()) {
+            count *= adtypep->elementsConst();
+        }
+        const AstStructDType* const structp = dvsUnpackedStructp(dtypep);
+        if (!structp) return elementCount(dtypep) * count;
+        uint32_t members = 0;
+        for (const std::pair<const AstMemberDType*, bool>& member : structMembers(structp, rand)) {
+            members += varCount(member.first->subDTypep(), member.second);
+        }
+        return members * count;
+    }
+    // Problem variables of nodep, a random variable or a part of one
+    uint32_t varCount(const AstNodeExpr* nodep) const {
+        return varCount(nodep->dtypep(), isRandPath(nodep));
+    }
+    // Offset of the problem variables of the member selp selects among those of its struct
+    uint32_t memberOffset(const AstStructSel* selp) const {
+        const AstMemberDType* const memberp = selMemberp(selp);
+        uint32_t offset = 0;
+        for (const std::pair<const AstMemberDType*, bool>& member : structMembers(
+                 dvsUnpackedStructp(selp->fromp()->dtypep()), isRandPath(selp->fromp()))) {
+            if (member.first == memberp) return offset;
+            offset += varCount(member.first->subDTypep(), member.second);
+        }
+        selp->v3fatalSrc("Member of a struct without problem variables");
+        return 0;  // LCOV_EXCL_LINE
     }
     // While its rand_mode() bit is off, random variable varp keeps its value (IEEE 1800-2023
     // 18.8): each element is constrained to its value before the call
@@ -318,14 +440,15 @@ class DvsProblemBuilder final {
         // Not stateValue(): that of varp is varp itself
         AstVarRef* const refp
             = new AstVarRef{flp, VN_AS(varp->user2p(), NodeModule), varp, VAccess::READ};
-        newTempp(refp, "held" + std::to_string(m_varInfos.size()), varp->dtypep());
+        const Arg heldArg
+            = newTempp(refp, "held" + std::to_string(m_varInfos.size()), varp->dtypep(), false);
         VL_DO_DANGLING(refp->deleteTree(), refp);
         const uint32_t id = m_varIds.at(varp);
-        for (uint32_t i = 0; i < elementCount(varp->dtypep()); ++i) {
-            const uint32_t info = m_varInfos[id + i];
-            const Value held
-                = varValue(newVar(info & DVS_INFO_WIDTH, info & DVS_INFO_SIGNED, true));
-            const Value same = binary(DVS_BIN_EQ, varValue(id + i), held, true);
+        // A STATE copy, of the same problem variables
+        const uint32_t heldId = m_varInfos.size();
+        addVars(heldArg, varp->dtypep(), true, true, false);
+        for (uint32_t i = 0; i < varCount(varp->dtypep(), true); ++i) {
+            const Value same = binary(DVS_BIN_EQ, varValue(id + i), varValue(heldId + i), true);
             // No location: UNSATCONSTR lists the user's constraints only
             dvs_builder_add_constraint(m_builderp, binary(DVS_BIN_OR, on, same, true).expr);
             m_constraintInfos.emplace_back();
@@ -629,6 +752,10 @@ class DvsProblemBuilder final {
     int64_t randRefId(AstNodeExpr* nodep) {
         if (AstVarRef* const refp = VN_CAST(nodep, VarRef)) return varRefId(refp);
         if (AstMemberRef* const selp = VN_CAST(nodep, MemberRef)) return importVarId(selp);
+        if (AstStructSel* const selp = VN_CAST(nodep, StructSel)) {
+            const int64_t structId = randRefId(selp->fromp());
+            return structId < 0 ? -1 : structId + memberOffset(selp);
+        }
         AstArraySel* const selp = VN_AS(nodep, ArraySel);
         const int64_t arrayId = randRefId(selp->fromp());
         const AstUnpackArrayDType* const adtypep
@@ -642,7 +769,7 @@ class DvsProblemBuilder final {
         const uint64_t index = indexp->num().toUQuad();
         VL_DO_DANGLING(indexp->deleteTree(), indexp);
         if (arrayId < 0 || index >= static_cast<uint64_t>(adtypep->elementsConst())) return -1;
-        return arrayId + index * elementCount(adtypep->subDTypep());
+        return arrayId + index * varCount(selp);
     }
     // Problem variables of nodep, a random variable, an element of a random array, or an
     // unpacked array of them; refused if an index is out of range
@@ -653,7 +780,7 @@ class DvsProblemBuilder final {
             return {newVar(1, false, true)};  // A placeholder: the problem is not built
         }
         std::vector<uint32_t> ids;  // An unpacked array's elements are consecutive
-        for (uint32_t i = 0; i < elementCount(nodep->dtypep()); ++i) ids.push_back(id + i);
+        for (uint32_t i = 0; i < varCount(nodep); ++i) ids.push_back(id + i);
         return ids;
     }
     // Problem variable of refp, a random variable: of this object, or in a site part an import
@@ -666,7 +793,9 @@ class DvsProblemBuilder final {
     }
     // A variable of dtypep passed to the call, assigned exprp before it: a local of the
     // function, or for a part a member of the class (it is read after the function returns)
-    void newTempp(AstNodeExpr* exprp, const std::string& suffix, AstNodeDType* dtypep) {
+    // Its argument, also passed as a whole if whole
+    Arg newTempp(AstNodeExpr* exprp, const std::string& suffix, AstNodeDType* dtypep,
+                 bool whole = true) {
         FileLine* const flp = exprp->fileline();
         // A site part is solved before its function returns
         const bool local = !m_site.part || m_site.inlinePart;
@@ -683,12 +812,22 @@ class DvsProblemBuilder final {
         const Arg arg{varp, local};
         m_funcp->addStmtsp(
             new AstAssign{flp, newArgRefp(flp, arg, VAccess::WRITE), exprp->cloneTree(false)});
-        m_args.push_back(arg);
+        if (whole) m_args.push_back(arg);
+        return arg;
     }
     // The argument of the call for arg: a member of the elements of an array of structs is
     // passed as a view of the array (vlDvsField) that reads and writes it
     static AstNodeExpr* newArgp(FileLine* flp, const Arg& arg) {
-        AstVarRef* const refp = newArgRefp(flp, arg, VAccess::READWRITE);
+        AstNodeExpr* refp = newArgRefp(flp, arg, VAccess::READWRITE);
+        // A member of unpacked structs, as its own argument
+        for (const Arg::Step& step : arg.path) {
+            if (step.memberp) {
+                refp = new AstStructSel{flp, refp, step.memberp->name()};
+                refp->dtypep(step.memberp->subDTypep());
+            } else {
+                refp = new AstArraySel{flp, refp, static_cast<int>(step.index)};
+            }
+        }
         if (!arg.memberp) return refp;
         // A StructSel, which V3Name renames with the member, or a MemberRef
         AstCExpr* const elemp = new AstCExpr{flp, AstCExpr::Pure{}, "vlElem"};
@@ -970,6 +1109,12 @@ class DvsProblemBuilder final {
     // Values of nodep, a random variable, an element of a random array, or an unpacked array
     // of them, one per element in storage order
     std::vector<Value> values(AstNodeExpr* nodep) {
+        if (AstStructSel* const memberSelp = VN_CAST(nodep, StructSel)) {
+            // Those of the member, among those of its struct
+            const std::vector<Value> from = values(memberSelp->fromp());
+            const auto firstIt = from.begin() + memberOffset(memberSelp);
+            return {firstIt, firstIt + varCount(nodep)};
+        }
         AstArraySel* const selp = VN_CAST(nodep, ArraySel);
         if (!selp) {
             std::vector<Value> result;
@@ -977,7 +1122,7 @@ class DvsProblemBuilder final {
             return result;
         }
         const std::vector<Value> from = values(selp->fromp());
-        const uint32_t stride = elementCount(nodep->dtypep());
+        const uint32_t stride = varCount(nodep);
         const uint32_t elements = from.size() / stride;
         std::vector<Value> result(stride, constant(0, from[0].width, from[0].isSigned));
         AstConst* const indexp = newBoundConstp(selp->bitp());
@@ -1126,7 +1271,9 @@ class DvsProblemBuilder final {
                     item.width, item.isSigned, false};
         }
         case VNType::StructSel: {
-            AstCMethodHard* const atp = VN_AS(VN_AS(nodep, StructSel)->fromp(), CMethodHard);
+            // A member of the elements of a dynamic array or queue; else of a random variable
+            AstCMethodHard* const atp = VN_CAST(VN_AS(nodep, StructSel)->fromp(), CMethodHard);
+            if (!atp) return values(nodep).front();
             return elemValue(fieldArrayId(VN_AS(nodep, StructSel)), expr(atp->pinsp()));
         }
         case VNType::CMethodHard: {
@@ -1475,9 +1622,8 @@ class DvsProblemBuilder final {
                 }
                 m_disables.push_back({cexprp->exprp(), guards.empty(), guard});
             } else if (AstConstraintIf* const ifp = VN_CAST(itemp, ConstraintIf)) {
-                if (!ifp->existsAndNext([](const AstConstraintExpr* cexprp) {
-                        return cexprp->isDisableSoft();
-                    })) {
+                if (!ifp->existsAndNext(
+                        [](const AstConstraintExpr* cexprp) { return cexprp->isDisableSoft(); })) {
                     continue;
                 }
                 const Value cond = asBool(expr(ifp->condp()));
@@ -1568,15 +1714,21 @@ class DvsProblemBuilder final {
                 }
             } else {
                 AstConstraintBefore* const beforep = VN_AS(itemp, ConstraintBefore);
-                std::vector<uint32_t> rhsIds;
+                // Each with whether it is a member of a packed value
+                std::vector<std::pair<uint32_t, bool>> rhsIds;
                 for (AstNode* rhsp = beforep->rhssp(); rhsp; rhsp = rhsp->nextp()) {
                     for (const uint32_t id : beforeIds(VN_AS(rhsp, NodeExpr))) {
-                        rhsIds.push_back(id);
+                        rhsIds.emplace_back(id, VN_IS(rhsp, Sel));
                     }
                 }
                 for (AstNode* lhsp = beforep->lhssp(); lhsp; lhsp = lhsp->nextp()) {
                     for (const uint32_t lhsId : beforeIds(VN_AS(lhsp, NodeExpr))) {
-                        for (const uint32_t rhsId : rhsIds) m_befores.emplace_back(lhsId, rhsId);
+                        for (const std::pair<uint32_t, bool>& rhs : rhsIds) {
+                            // Members of the same packed value are solved together ('solve
+                            // s.a before s.b'), not in a circle
+                            if (lhsId == rhs.first && (rhs.second || VN_IS(lhsp, Sel))) continue;
+                            m_befores.emplace_back(lhsId, rhs.first);
+                        }
                     }
                 }
             }
@@ -1651,9 +1803,13 @@ class DvsProblemBuilder final {
     // elements, as a fixed-size array is (its size is solved first anyway, IEEE 1800-2023
     // 18.5.8.1)
     std::vector<uint32_t> beforeIds(AstNodeExpr* exprp) {
+        // A member of a packed value: the value
+        while (AstSel* const selp = VN_CAST(exprp, Sel)) exprp = selp->fromp();
         if (isDynArray(exprp->dtypep())) return {DVS_ARRAY_MEMBER(arrayId(exprp))};
         // A member of the elements of an array of structs: all its elements
-        if (VN_IS(exprp, StructSel)) return {DVS_ARRAY_MEMBER(fieldArrayId(exprp))};
+        if (VN_IS(exprp, StructSel) && VN_IS(VN_AS(exprp, StructSel)->fromp(), CMethodHard)) {
+            return {DVS_ARRAY_MEMBER(fieldArrayId(exprp))};
+        }
         return randRefIds(exprp);
     }
     void addSolveOrder(AstNode* nodep) {
@@ -1727,6 +1883,23 @@ public:
         UASSERT(m_builderp, "dv-solve builder out of memory");
         dvs_builder_set_explicit(m_builderp);
         m_constraintInfos.push_back(location(site.flp));
+        // The members of unpacked structs of random variables read, which have problem
+        // variables (structMembers())
+        for (const DvsSite::Block& block : site.blocks) {
+            if (!block.itemsp) continue;
+            block.itemsp->foreachAndNext([&](const AstStructSel* selp) {
+                const AstNode* basep = selp->fromp();
+                while (VN_IS(basep, StructSel) || VN_IS(basep, ArraySel)) {
+                    basep = VN_IS(basep, StructSel) ? VN_AS(basep, StructSel)->fromp()
+                                                    : VN_AS(basep, ArraySel)->fromp();
+                }
+                const AstVarRef* const refp = VN_CAST(basep, VarRef);
+                if (refp && refp->varp()->rand().isRandomizable()
+                    && dvsUnpackedStructp(selp->fromp()->dtypep())) {
+                    m_readMembers.insert(selMemberp(selp));
+                }
+            });
+        }
     }
     ~DvsProblemBuilder() { dvs_builder_destroy(m_builderp); }
 
@@ -1751,9 +1924,9 @@ public:
         }
         // The 'disable soft' items first, as they apply to the soft constraints before them
         for (const DvsSite::Block& block : m_site.blocks) {
-            if (!block.itemsp
-                || !block.itemsp->existsAndNext(
-                    [](const AstConstraintExpr* cexprp) { return cexprp->isDisableSoft(); })) {
+            if (!block.itemsp || !block.itemsp->existsAndNext([](const AstConstraintExpr* cexprp) {
+                    return cexprp->isDisableSoft();
+                })) {
                 continue;
             }
             std::vector<Value> guards;
@@ -2018,6 +2191,31 @@ bool dvsIsSlotPath(const AstNodeExpr* nodep) {
     return refp ? varp->isClassMember() : dvsIsSlotPath(selp->fromp());
 }
 
+// Why the builder cannot solve the rand members of dtypep, an unpacked struct, or "" if it
+// can: of integral types, unpacked structs, or unpacked arrays of them, as a random variable
+// (a rand member of type real keeps its value)
+static std::string structUnsupported(const AstNodeDType* dtypep) {
+    for (const AstMemberDType* memberp = dvsUnpackedStructp(dtypep)->membersp(); memberp;
+         memberp = VN_AS(memberp->nextp(), MemberDType)) {
+        if (!memberp->rand().isRandomizable()) continue;
+        const AstNodeDType* leafDTypep = memberp->subDTypep()->skipRefp();
+        while (const AstUnpackArrayDType* const adtypep = VN_CAST(leafDTypep, UnpackArrayDType)) {
+            leafDTypep = adtypep->subDTypep()->skipRefp();
+        }
+        if (dvsUnpackedStructp(leafDTypep)) {
+            const std::string why = structUnsupported(leafDTypep);
+            if (!why.empty()) return why;
+            continue;
+        }
+        const AstBasicDType* const basicp = VN_CAST(leafDTypep, BasicDType);
+        if (!leafDTypep->isIntegralOrPacked() && !(basicp && basicp->isDouble())) {
+            return "random member of type " + memberp->subDTypep()->skipRefp()->prettyDTypeNameQ()
+                   + " of a struct";
+        }
+    }
+    return "";
+}
+
 std::string dvsRandVarUnsupported(const AstVar* varp) {
     const RandomizeMode mode = {.asUQuad = varp->user1()};
     // An unpacked array is solved element by element, a dynamic array or queue as an array
@@ -2050,6 +2248,10 @@ std::string dvsRandVarUnsupported(const AstVar* varp) {
         return "rand_mode() or randomize() arguments for a constrained static variable, dynamic"
                " array or queue";
     }
+    // Of unpacked structs: a problem variable per element of each member (or 32-bit word)
+    if (!isDynArray(varp->dtypep()) && dvsUnpackedStructp(dtypep)) {
+        return structUnsupported(dtypep);
+    }
     if (!dtypep->isIntegralOrPacked()) {
         return "random variable of type " + dtypep->prettyDTypeNameQ();
     }
@@ -2058,6 +2260,15 @@ std::string dvsRandVarUnsupported(const AstVar* varp) {
         return "random variable wider than 64 bits";
     }
     return "";
+}
+
+const AstStructDType* dvsUnpackedStructp(const AstNodeDType* dtypep) {
+    dtypep = dtypep->skipRefp();
+    while (const AstUnpackArrayDType* const adtypep = VN_CAST(dtypep, UnpackArrayDType)) {
+        dtypep = adtypep->subDTypep()->skipRefp();
+    }
+    const AstStructDType* const structp = VN_CAST(dtypep, StructDType);
+    return structp && !structp->packed() ? structp : nullptr;
 }
 
 std::vector<const AstMemberDType*> dvsStructFields(const AstNodeDType* dtypep, bool rand) {
