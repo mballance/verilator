@@ -178,7 +178,8 @@ private:
                    || AstClass::isClassExtendedFrom(bp, ap);
         };
         if (m_classps.empty()) {
-            v3Global.rootp()->foreach([&](const AstClass* otherp) { m_classps.push_back(otherp); });
+            v3Global.rootp()->foreach(
+                [&](const AstClass* otherp) { m_classps.push_back(otherp); });
         }
         std::set<const AstClass*> seen;
         std::vector<const AstClass*> todo{classp};
@@ -399,8 +400,7 @@ private:
     // Update the marks of the expressions above nodep, after its own changed
     void remarkAbove(AstNode* nodep) {
         for (AstNode* abovep = parentp(nodep);
-             abovep && (VN_IS(abovep, NodeExpr) || VN_IS(abovep, Arg));
-             abovep = parentp(abovep)) {
+             abovep && (VN_IS(abovep, NodeExpr) || VN_IS(abovep, Arg)); abovep = parentp(abovep)) {
             const bool dependent = childrenMark(abovep);
             if (dependent == (abovep->user1() != 0)) return;
             abovep->user1(dependent);

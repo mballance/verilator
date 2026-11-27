@@ -212,9 +212,12 @@ public:
 #ifdef VL_DEFAULT_SOLVER_DVS
         : m_e{DVS} {}
 #else
-        : m_e{SMT} {}
+        : m_e{SMT} {
+    }
 #endif
-    const char* ascii() const { return m_e == DVS ? "dvs" : "smt"; }
+        const char* ascii() const {
+        return m_e == DVS ? "dvs" : "smt";
+    }
     // cppcheck-suppress noExplicitConstructor
     constexpr VSolverBackend(en _e)
         : m_e{_e} {}
