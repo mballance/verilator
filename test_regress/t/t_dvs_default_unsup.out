@@ -125,10 +125,10 @@
                              : ... note: In instance 't'
   118 |     s < 10;
       |     ^
-%Error: t/t_dvs_unsup.v:125:18: Unsupported: 'disable soft' with --solver-dvs (the default back-end; use --solver-smt)
+%Error: t/t_dvs_unsup.v:125:33: Unsupported: 'disable soft' in a 'foreach' with --solver-dvs (the default back-end; use --solver-smt)
                               : ... note: In instance 't'
-  125 |   constraint c2 {disable soft x;}
-      |                  ^~~~~~~
+  125 |   constraint c2 {foreach (x[i]) disable soft x;}
+      |                                 ^~~~~~~
 %Error: t/t_dvs_unsup.v:131:26: Unsupported: 'dist' under a condition that depends on a random variable with --solver-dvs (the default back-end; use --solver-smt)
                               : ... note: In instance 't'
   131 |   constraint c {if (s) x dist {1 := 1, 2 := 1};}

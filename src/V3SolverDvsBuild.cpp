@@ -231,6 +231,13 @@ class DvsProblemBuilder final {
     int64_t m_itemLevel = -1;  // Level of 'item.index' in a reduction over a dynamic array
     std::vector<std::string> m_constraintInfos;  // Site, then location and source per hard
     size_t m_nSofts = 0;  // Soft constraints added
+    struct DisableSoft final {  // A 'disable soft'
+        const AstNodeExpr* targetp;  // The variable whose soft constraints it disables
+        bool always;  // Unconditional, else when guard holds
+        Value guard;  // Its conditions, and the enable of its block
+    };
+    std::vector<DisableSoft> m_disables;  // In the order of the items
+    size_t m_nDisables = 0;  // Those of the items added
     std::vector<std::pair<uint32_t, uint32_t>> m_befores;  // 'solve first before second'
     bool m_failed = false;  // An unsupported construct was reported
 
@@ -1456,15 +1463,66 @@ class DvsProblemBuilder final {
             dvs_builder_add_dist_ex(m_builderp, id, guard, entries.size(), entries.data());
         }
     }
+    // The 'disable soft' items of itemsp (not in a 'foreach', V3SolverDvsCheck), in order,
+    // under guards
+    void addDisables(AstNode* itemsp, const std::vector<Value>& guards) {
+        for (AstNode* itemp = itemsp; itemp; itemp = itemp->nextp()) {
+            if (const AstConstraintExpr* const cexprp = VN_CAST(itemp, ConstraintExpr)) {
+                if (!cexprp->isDisableSoft()) continue;
+                Value guard = guards.empty() ? Value{} : asBool(guards.front());
+                for (size_t i = 1; i < guards.size(); ++i) {
+                    guard = binary(DVS_BIN_AND, guard, asBool(guards[i]), true);
+                }
+                m_disables.push_back({cexprp->exprp(), guards.empty(), guard});
+            } else if (AstConstraintIf* const ifp = VN_CAST(itemp, ConstraintIf)) {
+                if (!ifp->existsAndNext([](const AstConstraintExpr* cexprp) {
+                        return cexprp->isDisableSoft();
+                    })) {
+                    continue;
+                }
+                const Value cond = asBool(expr(ifp->condp()));
+                std::vector<Value> inner = guards;
+                inner.push_back(cond);
+                addDisables(ifp->thensp(), inner);
+                inner.back() = logNot(cond);
+                addDisables(ifp->elsesp(), inner);
+            }
+        }
+    }
+    // Whether exprp reads targetp, the variable of a 'disable soft'
+    static bool readsTarget(const AstNodeExpr* exprp, const AstNodeExpr* targetp) {
+        if (const AstMemberRef* const selp = VN_CAST(targetp, MemberRef)) {
+            return exprp->exists([&](const AstMemberRef* readp) {
+                return readp->varp() == selp->varp() && readp->fromp()->sameTree(selp->fromp());
+            });
+        }
+        const AstVar* const varp = VN_AS(targetp, NodeVarRef)->varp();
+        return exprp->exists([&](const AstNodeVarRef* refp) { return refp->varp() == varp; });
+    }
+    // Soft constraint exprp, whose value is value, as the 'disable soft' items after it leave
+    // it: those of a variable it reads disable it (IEEE 1800-2023 18.5.13.2), when their
+    // guards hold. False if one always does.
+    bool undisabled(const AstNodeExpr* exprp, Value& value) {
+        for (size_t i = m_nDisables; i < m_disables.size(); ++i) {
+            const DisableSoft& disable = m_disables[i];
+            if (!readsTarget(exprp, disable.targetp)) continue;
+            if (disable.always) return false;
+            value = binary(DVS_BIN_OR, disable.guard, asBool(value), true);
+        }
+        return true;
+    }
     void addItems(AstNode* itemsp, const std::vector<Value>& guards) {
         for (AstNode* itemp = itemsp; itemp; itemp = itemp->nextp()) {
             if (AstConstraintExpr* const cexprp = VN_CAST(itemp, ConstraintExpr)) {
-                if (AstDist* const distp = VN_CAST(cexprp->exprp(), Dist)) {
+                if (cexprp->isDisableSoft()) {
+                    ++m_nDisables;  // Applied to the soft constraints before it
+                } else if (AstDist* const distp = VN_CAST(cexprp->exprp(), Dist)) {
                     addDist(distp, guards);
                 } else if (cexprp->isSoft() || m_soft) {
                     // Added now, as it may be in the body of a dv-solve foreach
-                    dvs_builder_add_soft_constraint(m_builderp,
-                                                    guarded(guards, expr(cexprp->exprp())),
+                    Value value = expr(cexprp->exprp());
+                    if (!undisabled(cexprp->exprp(), value)) continue;
+                    dvs_builder_add_soft_constraint(m_builderp, guarded(guards, value),
                                                     DVS_FIRST_SOFT - m_nSofts++);
                 } else {
                     addHard(guarded(guards, expr(cexprp->exprp())), cexprp->fileline());
@@ -1678,6 +1736,17 @@ public:
             for (AstVar* const slotp : slots(classp)) {
                 if (dvsIsSlotArray(slotp->dtypep())) slotArrayId(slotp);
             }
+        }
+        // The 'disable soft' items first, as they apply to the soft constraints before them
+        for (const DvsSite::Block& block : m_site.blocks) {
+            if (!block.itemsp
+                || !block.itemsp->existsAndNext(
+                    [](const AstConstraintExpr* cexprp) { return cexprp->isDisableSoft(); })) {
+                continue;
+            }
+            std::vector<Value> guards;
+            if (block.modeVarp) guards.push_back(enable(block));
+            addDisables(block.itemsp, guards);
         }
         for (const DvsSite::Block& block : m_site.blocks) {
             if (!block.itemsp) continue;

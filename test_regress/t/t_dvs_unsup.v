@@ -120,9 +120,9 @@ class RandMode;
 endclass
 
 class DisableSoft;
-  rand bit [7:0] x;
-  constraint c1 {soft x == 1;}
-  constraint c2 {disable soft x;}
+  rand bit [7:0] x[4];
+  constraint c1 {soft x[0] == 1;}
+  constraint c2 {foreach (x[i]) disable soft x;}
 endclass
 
 class DistIf;

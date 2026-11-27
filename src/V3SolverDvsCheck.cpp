@@ -41,8 +41,8 @@
 // dynamic arrays, '**' of a constant exponent or of a base of 2; calls of
 // functions returning an expression of their input ports, which V3SolverDvs
 // inlines (other calls are read before the call, as state); 'if'
-// constraints and implications; soft
-// constraints; 'dist', with values and weights read before the call, under
+// constraints and implications; soft constraints, and 'disable soft' outside
+// 'foreach' and site parts; 'dist', with values and weights read before the call, under
 // conditions that read no random variable; 'unique' outside conditions and
 // constraint_mode() blocks; 'solve before'. In the part of a class, also
 // random variables of other objects reached through rand class handles of this
@@ -89,6 +89,7 @@ class DvsCheckVisitor final : public VNVisitorConst {
     bool m_conditional = false;  // In a conditional constraint or a constraint_mode() block
     bool m_randCondition = false;  // In a constraint whose condition depends on a random variable
     bool m_soft = false;  // In a 'soft foreach'
+    bool m_foreach = false;  // In a 'foreach'
     std::set<const AstVar*> m_loopVars;  // Loop variables of 'foreach' over dynamic arrays
     uint32_t m_levels = 0;  // Loop levels over dynamic arrays bound
     bool m_slotForeach = false;  // In a 'foreach' over an array of class handles
@@ -381,7 +382,13 @@ class DvsCheckVisitor final : public VNVisitorConst {
     // VISITORS - constraint items
     void visit(AstConstraintExpr* nodep) override {
         if (nodep->isDisableSoft()) {
-            unsupported(nodep, "'disable soft'");
+            // Applied to the soft constraints of the problem before it
+            if (m_foreach) {
+                unsupported(nodep, "'disable soft' in a 'foreach'");
+            } else if (m_inlinePart) {
+                unsupported(nodep, "'disable soft' in randomize() with {...} on a class with rand"
+                                   " class handles, or extended with constraints");
+            }
         } else if (AstDist* const distp = VN_CAST(nodep->exprp(), Dist)) {
             checkDist(distp);
         } else {
@@ -431,6 +438,8 @@ class DvsCheckVisitor final : public VNVisitorConst {
         }
     }
     void visit(AstConstraintForeach* nodep) override {
+        VL_RESTORER(m_foreach);
+        m_foreach = true;
         AstNodeExpr* const fromp = nodep->headerp()->fromp();
         if (isDynArray(fromp->dtypep())) {
             // One loop variable, the index of a dynamic array or queue of scalars
