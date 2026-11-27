@@ -247,9 +247,9 @@ class Circular;
   }
 endclass
 
-class NoVars;
-  rand bit [7:0] x;
-  constraint c {1'b1;}
+class AssocWideKey;
+  rand bit [7:0] a[bit [64:0]];
+  constraint c {foreach (a[k]) a[k] < 8'd10;}
 endclass
 
 class VarSelect;
@@ -536,7 +536,7 @@ module t;
     Other a15;
     FourState a16;
     Circular a18;
-    NoVars a19;
+    AssocWideKey a19;
     VarSelect a20;
     WideState a21;
     WideExpr a22;

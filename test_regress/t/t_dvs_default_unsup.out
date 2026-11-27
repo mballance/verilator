@@ -190,10 +190,14 @@
                              : ... note: In instance 't'
   241 | class Circular;
       | ^~~~~
-%Error: t/t_dvs_unsup.v:250:1: Unsupported: constraints without variables with --solver-dvs (the default back-end; use --solver-smt)
-                             : ... note: In instance 't'
-  250 | class NoVars;
-      | ^~~~~
+%Error: t/t_dvs_unsup.v:252:26: Unsupported: associative array with keys of type 'bit[64:0]' with --solver-dvs (the default back-end; use --solver-smt)
+                              : ... note: In instance 't'
+  252 |   constraint c {foreach (a[k]) a[k] < 8'd10;}
+      |                          ^
+%Error: t/t_dvs_unsup.v:252:32: Unsupported: associative array with keys of type 'bit[64:0]' with --solver-dvs (the default back-end; use --solver-smt)
+                              : ... note: In instance 't'
+  252 |   constraint c {foreach (a[k]) a[k] < 8'd10;}
+      |                                ^
 %Error: t/t_dvs_unsup.v:258:18: Unsupported: bit select at a non-constant position of a random value with --solver-dvs (the default back-end; use --solver-smt)
                               : ... note: In instance 't'
   258 |   constraint c {x[i] == 1'b1;}

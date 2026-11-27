@@ -1752,16 +1752,12 @@ public:
             if (var.arrayId >= 0) dvs_builder_foreach_end(m_builderp);
         }
         for (AstVar* const varp : m_modeVars) addHold(varp);
-        if (m_varInfos.empty() && m_arrayInfos.empty()) {
-            if (m_site.hasItems()) {
-                unsupported(sitep, "constraints without variables");
-            } else if (!m_site.part) {
-                return {};
-            }
+        if (m_varInfos.empty() && m_arrayInfos.empty() && !m_site.hasItems() && !m_site.part) {
+            return {};
         }
         if (m_varInfos.empty() || m_args.empty()) {
-            // Only arrays, or only imports: a STATE placeholder, as the call passes one
-            // variable at least
+            // Only arrays, only imports, or constraints of constants only: a STATE
+            // placeholder, as the call passes one variable at least
             AstConst* const zerop = new AstConst{m_site.flp, AstConst::BitFalse{}};
             stateValue(zerop);
             VL_DO_DANGLING(zerop->deleteTree(), zerop);
