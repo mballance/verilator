@@ -85,6 +85,8 @@ class SolverDvsLowering final : public V3SolverLowering {
     // STATE
     std::map<const AstClass*, bool> m_extendedWithConstraints;  // Cache, see that method
     std::set<const AstClass*> m_slotClasses;  // Classes of the slots of the classes randomized
+    std::map<const AstClass*, bool> m_partRecursive;  // Cache, see partRecursive()
+    std::vector<const AstClass*> m_classps;  // All classes, for partRecursive()
 
 public:
     // CONSTRUCTORS
@@ -156,6 +158,35 @@ private:
         }
         return false;
     }
+    // Whether the __Vdvs_part method of classp may call itself: a chain of slots leads back
+    // to classp. A call on a slot may run the method of the slot's class, of a class it
+    // extends, or of a class extending it, so each of those is followed.
+    bool partRecursive(const AstClass* classp) {
+        const auto pair = m_partRecursive.emplace(classp, false);
+        if (!pair.second) return pair.first->second;
+        const auto related = [](const AstClass* ap, const AstClass* bp) {
+            return ap == bp || AstClass::isClassExtendedFrom(ap, bp)
+                   || AstClass::isClassExtendedFrom(bp, ap);
+        };
+        if (m_classps.empty()) {
+            v3Global.rootp()->foreach([&](const AstClass* otherp) { m_classps.push_back(otherp); });
+        }
+        std::set<const AstClass*> seen;
+        std::vector<const AstClass*> todo{classp};
+        while (!todo.empty()) {
+            const AstClass* const fromp = todo.back();
+            todo.pop_back();
+            for (const AstVar* const slotp : dvsSlots(fromp)) {
+                const AstClass* const slotClassp = dvsHandleClassp(slotp->dtypep());
+                for (const AstClass* const otherp : m_classps) {
+                    if (!related(otherp, slotClassp)) continue;
+                    if (otherp == classp) pair.first->second = true;
+                    if (seen.insert(otherp).second) todo.push_back(otherp);
+                }
+            }
+        }
+        return pair.first->second;
+    }
     // The __Vdvs_part method of classp, created on first use
     AstTask* partTaskp(AstClass* classp) {
         if (AstNode* const foundp = m_memberMap.findMember(classp, PART_TASK_NAME)) {
@@ -164,6 +195,8 @@ private:
         AstTask* const taskp = new AstTask{classp->fileline(), PART_TASK_NAME};
         taskp->classMethod(true);
         taskp->isVirtual(classp->isExtended());
+        // A cycle of slots makes the method recursive (as V3Randomize's nested randomize())
+        if (partRecursive(classp)) taskp->recursive(true);
         classp->addMembersp(taskp);
         m_memberMap.insert(classp, taskp);
         return taskp;
