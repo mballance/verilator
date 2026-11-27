@@ -99,6 +99,8 @@ public:
                 m_slotClasses.insert(dvsHandleClassp(slotp->dtypep()));
             }
         });
+        v3Global.rootp()->foreach(
+            [&](AstConstraint* constrp) { foldIsUnbounded(constrp->itemsp()); });
     }
     ~SolverDvsLowering() override = default;
 
@@ -319,6 +321,21 @@ private:
         return new AstConst{site.flp, AstConst::BitFalseErroring{}};
     }
 
+    // $isunbounded() is true only of the '$' token, never of an operand of a constraint:
+    // false, with the warning of the SMT back-end. It has no runtime implementation, so is
+    // replaced before the items are checked.
+    void foldIsUnbounded(AstNode* itemsp) {
+        for (AstNode* itemp = itemsp; itemp; itemp = itemp->nextp()) {
+            itemp->foreach([&](AstIsUnbounded* nodep) {
+                // Without the instance, as the SMT back-end reports it
+                nodep->fileline()->v3warn(CONSTRAINTIGN, "Unsupported: $isunbounded() in a"
+                                                         " constraint, treating as constant");
+                nodep->replaceWith(new AstConst{nodep->fileline(), AstConst::BitFalse{}});
+                pushDeletep(nodep);
+            });
+        }
+    }
+
     // In this.randomize() with {...}, the caller's object is the one randomized: make its
     // random members, captured as '__Vthis.member', references to the random variables.
     // Return the new first item.
@@ -403,6 +420,7 @@ public:
         if (thisVarp && (!callp || VN_IS(callp->fromp(), ThisRef))) {
             capturedTreep = ownRandMembers(capturedTreep, thisVarp);
         }
+        foldIsUnbounded(capturedTreep);
         for (AstNode* itemp = capturedTreep; itemp; itemp = itemp->nextp()) {
             markRandDependent(itemp);
         }
@@ -430,6 +448,7 @@ public:
             AstVar* const varp = VN_CAST(declp, Var);
             if (varp && varp->isStdRandomizeArg()) varp->rand(VRandAttr::RAND);
         }
+        foldIsUnbounded(capturedTreep);
         for (AstNode* itemp = capturedTreep; itemp; itemp = itemp->nextp()) {
             markRandDependent(itemp);
         }
