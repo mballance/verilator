@@ -67,7 +67,7 @@ endclass
 class DynIndexFunc;
   rand bit [7:0] arr[];
   function bit [7:0] f(int i);
-    return 8'(i);
+    if (i > 2) return 8'(i); else return 8'd0;
   endfunction
   constraint c {foreach (arr[i]) arr[i] != f(i);}
 endclass
@@ -99,10 +99,10 @@ endclass
 class Func;
   rand bit [7:0] x;
   rand bit [7:0] y;
-  function bit [7:0] f(bit [7:0] a);
-    return a + 1;
+  function bit [79:0] f(bit [7:0] a);
+    return {a, 72'd1};
   endfunction
-  constraint c {x == f(y);}
+  constraint c {{72'd0, x} == f(y);}
 endclass
 
 class RandC;
@@ -419,8 +419,8 @@ endclass
 class FuncWith;
   rand bit [7:0] x;
   rand bit [7:0] y;
-  function bit [7:0] f(bit [7:0] a);
-    return a + 1;
+  function bit [79:0] f(bit [7:0] a);
+    return {a, 72'd1};
   endfunction
 endclass
 
@@ -667,7 +667,7 @@ module t;
     a40 = new;
     void'(a40.randomize());
     a41 = new;
-    void'(a41.randomize() with {x == f(y);});
+    void'(a41.randomize() with {{72'd0, x} == f(y);});
     a42 = new;
     void'(a42.randomize());
     a43 = new;

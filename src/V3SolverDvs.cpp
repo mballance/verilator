@@ -60,6 +60,7 @@
 #include "V3MemberMap.h"
 #include "V3SolverBackend.h"
 #include "V3SolverDvsBuild.h"
+#include "V3Task.h"
 
 #include <dv_solve/dvs_writer.h>
 
@@ -81,12 +82,15 @@ class SolverDvsLowering final : public V3SolverLowering {
 
     // Name of the method registering the part of an object
     static constexpr const char* PART_TASK_NAME = "__Vdvs_part";
+    // Most levels of calls inlined in a constraint, as one inlined expression may call
+    static constexpr int MAX_INLINE_DEPTH = 16;
 
     // STATE
     std::map<const AstClass*, bool> m_extendedWithConstraints;  // Cache, see that method
     std::set<const AstClass*> m_slotClasses;  // Classes of the slots of the classes randomized
     std::map<const AstClass*, bool> m_partRecursive;  // Cache, see partRecursive()
     std::vector<const AstClass*> m_classps;  // All classes, for partRecursive()
+    std::set<const AstNode*> m_stateCallps;  // Calls in constraints evaluated before the call
 
 public:
     // CONSTRUCTORS
@@ -99,8 +103,11 @@ public:
                 m_slotClasses.insert(dvsHandleClassp(slotp->dtypep()));
             }
         });
-        v3Global.rootp()->foreach(
-            [&](AstConstraint* constrp) { foldIsUnbounded(constrp->itemsp()); });
+        v3Global.rootp()->foreach([&](AstConstraint* constrp) {
+            foldIsUnbounded(constrp->itemsp());
+            // Not those not solved
+            if (!isClone(constrp)) inlineFuncs(constrp->itemsp());
+        });
     }
     ~SolverDvsLowering() override = default;
 
@@ -336,6 +343,194 @@ private:
         }
     }
 
+    // The expression a function returns, if its body only computes it from its input ports
+    // (and calls, unless method, as it is inlined into a call on another object); else
+    // nullptr. Its last assignment to the return variable (the first, of two, is its
+    // initializer), in a body with no condition or loop that could select another one.
+    static AstNodeExpr* returnExprp(AstFunc* funcp, bool method) {
+        AstVar* const retVarp = funcp->fvarp();
+        if (!retVarp) return nullptr;
+        if (funcp->exists([&](const AstNode* nodep) {
+                return VN_IS(nodep, If) || VN_IS(nodep, Case) || VN_IS(nodep, Loop)
+                       || (method && VN_IS(nodep, NodeFTaskRef));
+            })) {
+            return nullptr;
+        }
+        AstNodeExpr* retExprp = nullptr;
+        int assigns = 0;
+        funcp->foreach([&](AstNodeAssign* assignp) {
+            const AstVarRef* const lhsp = VN_CAST(assignp->lhsp(), VarRef);
+            if (lhsp && lhsp->varp() == retVarp) {
+                retExprp = assignp->rhsp();
+                ++assigns;
+            } else {
+                assigns = 3;  // Of another variable
+            }
+        });
+        if (assigns > 2 || !retExprp) return nullptr;
+        return retExprp;
+    }
+    // The parent of nodep, not the previous node in its list
+    static AstNode* parentp(AstNode* nodep) {
+        while (nodep->backp() && nodep->backp()->nextp() == nodep) nodep = nodep->backp();
+        return nodep->backp();
+    }
+    // Whether an expression nodep depends on a random variable, from the marks of its operands
+    bool childrenMark(const AstNode* nodep) const {
+        if (m_stateCallps.count(nodep)) return false;
+        bool dependent = false;
+        const auto mark = [&](const AstNode* listp) {
+            for (const AstNode* itemp = listp; itemp; itemp = itemp->nextp()) {
+                dependent |= itemp->user1() != 0;
+            }
+        };
+        if (const AstNodeFTaskRef* const callp = VN_CAST(nodep, NodeFTaskRef)) {
+            mark(callp->argsp());  // Not the object called (as V3Randomize marks it)
+        } else if (const AstArg* const argp = VN_CAST(nodep, Arg)) {
+            mark(argp->exprp());
+        } else {
+            for (const AstNode* const childp :
+                 {nodep->op1p(), nodep->op2p(), nodep->op3p(), nodep->op4p()}) {
+                mark(childp);
+            }
+        }
+        return dependent;
+    }
+    // Update the marks of the expressions above nodep, after its own changed
+    void remarkAbove(AstNode* nodep) {
+        for (AstNode* abovep = parentp(nodep);
+             abovep && (VN_IS(abovep, NodeExpr) || VN_IS(abovep, Arg));
+             abovep = parentp(abovep)) {
+            const bool dependent = childrenMark(abovep);
+            if (dependent == (abovep->user1() != 0)) return;
+            abovep->user1(dependent);
+        }
+    }
+    // Set the marks of nodep, an expression inlined from a function body: of the arguments
+    // as their originals (argps), of the variables of the body by whether they are random
+    bool markInlined(AstNode* nodep, const std::set<const AstNode*>& argps) {
+        if (argps.count(nodep)) return nodep->user1();
+        bool dependent = false;
+        for (AstNode* const childp :
+             {nodep->op1p(), nodep->op2p(), nodep->op3p(), nodep->op4p()}) {
+            for (AstNode* itemp = childp; itemp; itemp = itemp->nextp()) {
+                dependent |= markInlined(itemp, argps);
+            }
+        }
+        if (const AstNodeVarRef* const refp = VN_CAST(nodep, NodeVarRef)) {
+            dependent = refp->varp()->rand().isRandomizable() && !isHandle(refp);
+        }
+        nodep->user1(dependent);
+        return dependent;
+    }
+    // Copy the marks of fromp, an expression, to top, its clone
+    static void copyMarks(const AstNode* fromp, AstNode* top) {
+        top->user1(fromp->user1());
+        const AstNode* const fromChildps[]
+            = {fromp->op1p(), fromp->op2p(), fromp->op3p(), fromp->op4p()};
+        AstNode* const toChildps[] = {top->op1p(), top->op2p(), top->op3p(), top->op4p()};
+        for (int i = 0; i < 4; ++i) {
+            const AstNode* fromItemp = fromChildps[i];
+            for (AstNode* toItemp = toChildps[i]; fromItemp && toItemp;
+                 fromItemp = fromItemp->nextp(), toItemp = toItemp->nextp()) {
+                copyMarks(fromItemp, toItemp);
+            }
+        }
+    }
+    // The function callp calls inlined, its arguments for its ports; or nullptr if the
+    // function is not one returning an expression of its input ports
+    static AstNodeExpr* newInlinedp(AstNodeFTaskRef* callp, std::set<const AstNode*>& argps) {
+        AstFunc* const funcp = VN_CAST(callp->taskp(), Func);
+        AstNodeExpr* const retExprp
+            = funcp ? returnExprp(funcp, VN_IS(callp, MethodCall)) : nullptr;
+        if (!retExprp || retExprp->width() != callp->width()) return nullptr;
+        std::map<const AstVar*, AstNodeExpr*> argOf;
+        for (const auto& tconnect : V3Task::taskConnects(callp, funcp->declsp(), nullptr, false)) {
+            if (!tconnect.first->isReadOnly()) return nullptr;
+            if (tconnect.second && tconnect.second->exprp()) {
+                argOf.emplace(tconnect.first, tconnect.second->exprp());
+            }
+        }
+        const bool otherVar = retExprp->exists([&](const AstNodeVarRef* refp) {
+            return !argOf.count(refp->varp()) || refp->access().isWriteOrRW();
+        });
+        if (otherVar) return nullptr;
+        // Substituted through a placeholder parent, as the root may be a port
+        AstNodeExpr* inlinedp = retExprp->cloneTree(false);
+        AstArg* const holderp = new AstArg{callp->fileline(), "", inlinedp};
+        holderp->foreach([&](AstNodeVarRef* refp) {
+            AstNodeExpr* const argp = argOf.at(refp->varp());
+            AstNodeExpr* const clonep = argp->cloneTree(false);
+            copyMarks(argp, clonep);
+            argps.insert(clonep);
+            refp->replaceWith(clonep);
+            VL_DO_DANGLING(refp->deleteTree(), refp);
+        });
+        inlinedp = holderp->exprp()->unlinkFrBack();
+        VL_DO_DANGLING(holderp->deleteTree(), holderp);
+        return inlinedp;
+    }
+    // Whether nodep reads a loop variable of a 'foreach'
+    static bool readsLoopVar(const AstNode* nodep, const std::set<const AstVar*>& loopVarps) {
+        return nodep->exists(
+            [&](const AstNodeVarRef* refp) { return loopVarps.count(refp->varp()); });
+    }
+    // Inline the calls under nodep, innermost first; see inlineFuncs()
+    void inlineCalls(AstNode* nodep, const std::set<const AstVar*>& loopVarps, int depth) {
+        for (AstNode* const childp :
+             {nodep->op1p(), nodep->op2p(), nodep->op3p(), nodep->op4p()}) {
+            AstNode* nextp;
+            for (AstNode* itemp = childp; itemp; itemp = nextp) {
+                nextp = itemp->nextp();
+                inlineCalls(itemp, loopVarps, depth);
+            }
+        }
+        AstNodeFTaskRef* const callp = VN_CAST(nodep, NodeFTaskRef);
+        // Not a call returning a class handle, whose members are another object's
+        if (!callp || m_stateCallps.count(callp) || isHandle(callp)) return;
+        const bool dependent = callp->user1();
+        if (!dependent && !readsLoopVar(callp, loopVarps)) return;
+        std::set<const AstNode*> argps;
+        AstNodeExpr* const inlinedp
+            = depth < MAX_INLINE_DEPTH ? newInlinedp(callp, argps) : nullptr;
+        if (!inlinedp) {
+            // A loop variable of a 'foreach' over a dynamic array is reported as unsupported
+            if (!dependent) return;
+            // Without the instance, as the SMT back-end reports it
+            callp->fileline()->v3warn(
+                CONSTRAINTIGN, "Unsupported: complex function in constraint, treating as state");
+            m_stateCallps.insert(callp);
+            callp->user1(false);
+            remarkAbove(callp);
+            return;
+        }
+        markInlined(inlinedp, argps);
+        callp->replaceWith(inlinedp);
+        pushDeletep(callp);
+        remarkAbove(inlinedp);
+        inlineCalls(inlinedp, loopVarps, depth + 1);
+    }
+    // A call in a constraint of a function that returns an expression of its input ports is
+    // inlined, its arguments for its ports, as the SMT back-end does, when it depends on a
+    // random variable or reads the index of a 'foreach' (an index of a dynamic array is not
+    // known before the call); with a random argument, a call of any other function is
+    // evaluated before the call, with the warning of the SMT back-end. Done before the items
+    // are checked, once per item, setting the marks of the expressions changed.
+    void inlineFuncs(AstNode* itemsp) {
+        std::set<const AstVar*> loopVarps;
+        for (AstNode* itemp = itemsp; itemp; itemp = itemp->nextp()) {
+            itemp->foreach([&](const AstConstraintForeach* foreachp) {
+                for (const AstNode* elemp = foreachp->headerp()->elementsp(); elemp;
+                     elemp = elemp->nextp()) {
+                    if (const AstVar* const varp = VN_CAST(elemp, Var)) loopVarps.insert(varp);
+                }
+            });
+        }
+        for (AstNode* itemp = itemsp; itemp; itemp = itemp->nextp()) {
+            inlineCalls(itemp, loopVarps, 0);
+        }
+    }
+
     // In this.randomize() with {...}, the caller's object is the one randomized: make its
     // random members, captured as '__Vthis.member', references to the random variables.
     // Return the new first item.
@@ -369,7 +564,11 @@ private:
     // random member of the caller '__Vthis.member', a state value; only the marks of the
     // variable references, and of members of random objects, are kept. A class handle is
     // a state value: the objects solved are those the handles hold at the call.
-    static bool markRandDependent(AstNode* nodep) {
+    bool markRandDependent(AstNode* nodep) {
+        if (m_stateCallps.count(nodep)) {
+            nodep->user1(false);
+            return false;
+        }
         bool dependent = false;
         for (AstNode* const childp :
              {nodep->op1p(), nodep->op2p(), nodep->op3p(), nodep->op4p()}) {
@@ -421,6 +620,7 @@ public:
             capturedTreep = ownRandMembers(capturedTreep, thisVarp);
         }
         foldIsUnbounded(capturedTreep);
+        inlineFuncs(capturedTreep);
         for (AstNode* itemp = capturedTreep; itemp; itemp = itemp->nextp()) {
             markRandDependent(itemp);
         }
@@ -449,6 +649,7 @@ public:
             if (varp && varp->isStdRandomizeArg()) varp->rand(VRandAttr::RAND);
         }
         foldIsUnbounded(capturedTreep);
+        inlineFuncs(capturedTreep);
         for (AstNode* itemp = capturedTreep; itemp; itemp = itemp->nextp()) {
             markRandDependent(itemp);
         }

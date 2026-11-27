@@ -38,7 +38,9 @@
 // over one, the integral members of the elements of a dynamic array or queue
 // of unpacked structs or class handles that is not random ('q[i].m'); the
 // operators of dvsIsMappable(), $countones and the like outside loops over
-// dynamic arrays, '**' of a constant exponent or of a base of 2; 'if'
+// dynamic arrays, '**' of a constant exponent or of a base of 2; calls of
+// functions returning an expression of their input ports, which V3SolverDvs
+// inlines (other calls are read before the call, as state); 'if'
 // constraints and implications; soft
 // constraints; 'dist', with values and weights read before the call, under
 // conditions that read no random variable; 'unique' outside conditions and

@@ -2,9 +2,12 @@
   616 |     void'(a15.randomize() with {q.size() < 3;});
       |                                 ^
         ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
-%Error: t/t_dvs_unsup.v:670:38: Unsupported: operator FUNCREF 'f' on random variables with --solver-dvs (the default back-end; use --solver-smt)
-  670 |     void'(a41.randomize() with {x == f(y);});
-      |                                      ^
+%Error: t/t_dvs_unsup.v:670:33: Unsupported: expression wider than 64 bits on random variables with --solver-dvs (the default back-end; use --solver-smt)
+  670 |     void'(a41.randomize() with {{72'd0, x} == f(y);});
+      |                                 ^
+%Error: t/t_dvs_unsup.v:423:12: Unsupported: expression wider than 64 bits on random variables with --solver-dvs (the default back-end; use --solver-smt)
+  423 |     return {a, 72'd1};
+      |            ^
 %Error: t/t_dvs_unsup.v:676:33: Unsupported: 'solve before' in randomize() with {...} on a class with rand class handles, or extended with constraints with --solver-dvs (the default back-end; use --solver-smt)
   676 |     void'(a44.randomize() with {solve w before l.v;});
       |                                 ^~~~~
@@ -98,10 +101,14 @@
                              : ... note: In instance 't'
    95 |   constraint c {soft foreach (arr[i]) arr[i] dist {1 := 1, 2 := 1};}
       |                                              ^~~~
-%Error: t/t_dvs_unsup.v:105:22: Unsupported: operator FUNCREF 'f' on random variables with --solver-dvs (the default back-end; use --solver-smt)
+%Error: t/t_dvs_unsup.v:105:17: Unsupported: expression wider than 64 bits on random variables with --solver-dvs (the default back-end; use --solver-smt)
                               : ... note: In instance 't'
-  105 |   constraint c {x == f(y);}
-      |                      ^
+  105 |   constraint c {{72'd0, x} == f(y);}
+      |                 ^
+%Error: t/t_dvs_unsup.v:103:12: Unsupported: expression wider than 64 bits on random variables with --solver-dvs (the default back-end; use --solver-smt)
+                              : ... note: In instance 't'
+  103 |     return {a, 72'd1};
+      |            ^
 %Error: t/t_dvs_unsup.v:110:17: Unsupported: randc variable in a constraint with --solver-dvs (the default back-end; use --solver-smt)
                               : ... note: In instance 't'
   110 |   constraint c {x < 10;}
