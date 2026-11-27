@@ -132,7 +132,7 @@ class DistIf;
 endclass
 
 class UniqueIf;
-  rand bit [7:0] x;
+  rand bit [7:0] x[];
   rand bit [7:0] y;
   rand bit s;
   constraint c {if (s) unique {x, y};}

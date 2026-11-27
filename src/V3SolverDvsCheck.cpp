@@ -43,8 +43,8 @@
 // inlines (other calls are read before the call, as state); 'if'
 // constraints and implications; soft constraints, and 'disable soft' outside
 // 'foreach' and site parts; 'dist', with values and weights read before the call, under
-// conditions that read no random variable; 'unique' outside conditions and
-// constraint_mode() blocks; 'solve before'. In the part of a class, also
+// conditions that read no random variable; 'unique', of dynamic arrays outside
+// conditions and constraint_mode() blocks; 'solve before'. In the part of a class, also
 // random variables of other objects reached through rand class handles of this
 // object ('s.x', 's.t.x', and elements of their fixed-size arrays), read as
 // operands (not in 'dist', 'unique', 'solve before' or reductions); not their
@@ -409,12 +409,13 @@ class DvsCheckVisitor final : public VNVisitorConst {
             unsupported(nodep, "'unique' in a 'foreach' over a dynamic array");
             return;
         }
-        if (m_conditional) {
-            unsupported(nodep, "'unique' in a conditional constraint or a block with"
-                               " constraint_mode()");
-            return;
-        }
         for (const AstNode* itemp = nodep->rangesp(); itemp; itemp = itemp->nextp()) {
+            if (m_conditional && isDynArray(itemp->dtypep())) {
+                // Its elements are not variables to compare pair by pair
+                unsupported(itemp, "'unique' of a dynamic array or queue in a conditional"
+                                   " constraint or a block with constraint_mode()");
+                return;
+            }
             checkRandVarRef(itemp, "'unique'", true);
             if (elementWidth(itemp) != elementWidth(nodep->rangesp())) {
                 unsupported(itemp, "'unique' of variables of different widths");

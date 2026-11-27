@@ -133,10 +133,10 @@
                               : ... note: In instance 't'
   131 |   constraint c {if (s) x dist {1 := 1, 2 := 1};}
       |                          ^~~~
-%Error: t/t_dvs_unsup.v:138:24: Unsupported: 'unique' in a conditional constraint or a block with constraint_mode() with --solver-dvs
+%Error: t/t_dvs_unsup.v:138:32: Unsupported: 'unique' of a dynamic array or queue in a conditional constraint or a block with constraint_mode() with --solver-dvs
                               : ... note: In instance 't'
   138 |   constraint c {if (s) unique {x, y};}
-      |                        ^~~~~~
+      |                                ^
 %Error: t/t_dvs_unsup.v:144:28: Unsupported: 'unique' of variables of different widths with --solver-dvs
                               : ... note: In instance 't'
   144 |   constraint c {unique {x, y};}

@@ -1553,7 +1553,19 @@ class DvsProblemBuilder final {
                     }
                     for (const uint32_t id : randRefIds(exprp)) ids.push_back(id);
                 }
-                dvs_builder_add_all_different(m_builderp, ids.size(), ids.data());
+                if (guards.empty()) {
+                    dvs_builder_add_all_different(m_builderp, ids.size(), ids.data());
+                    continue;
+                }
+                // all_different takes no guard: each pair differs, when the guards hold (of
+                // variables, not dynamic arrays, V3SolverDvsCheck)
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    for (size_t j = i + 1; j < ids.size(); ++j) {
+                        const Value neq
+                            = binary(DVS_BIN_NEQ, varValue(ids[i]), varValue(ids[j]), true);
+                        addHard(guarded(guards, neq), uniquep->fileline());
+                    }
+                }
             } else {
                 AstConstraintBefore* const beforep = VN_AS(itemp, ConstraintBefore);
                 std::vector<uint32_t> rhsIds;
