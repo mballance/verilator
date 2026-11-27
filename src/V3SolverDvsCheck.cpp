@@ -106,7 +106,7 @@ class DvsCheckVisitor final : public VNVisitorConst {
                               " rand class handles, or extended with constraints");
             return;
         }
-        const std::string why = dvsRandVarUnsupported(varp);
+        const std::string why = dvsRandVarUnsupported(varp, m_part);
         if (!why.empty()) unsupported(refp, why);
     }
     // A random variable or an element of a random array: its variable, else nullptr

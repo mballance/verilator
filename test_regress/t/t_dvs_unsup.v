@@ -106,8 +106,8 @@ class Func;
 endclass
 
 class RandC;
-  randc bit [3:0] x;
-  constraint c {x < 10;}
+  randc bit [3:0] x[];
+  constraint c {foreach (x[i]) x[i] < 10;}
 endclass
 
 class RandMode;

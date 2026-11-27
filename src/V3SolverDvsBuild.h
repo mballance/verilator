@@ -61,8 +61,9 @@ struct DvsSite final {
 // The value of nodep, if it is a constant expression, as a new node; else nullptr
 AstConst* dvsNewConstp(AstNodeExpr* nodep) VL_MT_DISABLED;
 
-// Why the builder cannot solve random variable varp, or "" if it can
-std::string dvsRandVarUnsupported(const AstVar* varp) VL_MT_DISABLED;
+// Why the builder cannot solve random variable varp, or "" if it can; if part, in the part of
+// a class (DvsSite::part)
+std::string dvsRandVarUnsupported(const AstVar* varp, bool part) VL_MT_DISABLED;
 
 // The members of unpacked struct dtypep that the elements of a dynamic array or queue of it
 // have a problem array for, in order: the rand members of a random one, else the integral
