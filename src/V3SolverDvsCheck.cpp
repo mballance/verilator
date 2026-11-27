@@ -37,8 +37,9 @@
 // at most 64 bits, and arrays of them as 'inside' set members; in a 'foreach'
 // over one, the integral members of the elements of a dynamic array or queue
 // of unpacked structs or class handles that is not random ('q[i].m'); the
-// operators of dvsIsMappable(), '**' of a constant exponent or of a base of
-// 2; 'if' constraints and implications; soft
+// operators of dvsIsMappable(), $countones and the like outside loops over
+// dynamic arrays, '**' of a constant exponent or of a base of 2; 'if'
+// constraints and implications; soft
 // constraints; 'dist', with values and weights read before the call, under
 // conditions that read no random variable; 'unique' outside conditions and
 // constraint_mode() blocks; 'solve before'. In the part of a class, also
@@ -289,6 +290,24 @@ class DvsCheckVisitor final : public VNVisitorConst {
     // An operator of dvsIsMappable() that V3SolverDvsBuild maps in some cases only: whether
     // nodep is one of them (reported if not)
     bool checkOperator(const AstNodeExpr* nodep) {
+        if (VN_IS(nodep, CountOnes) || VN_IS(nodep, CountBits) || VN_IS(nodep, CLog2)
+            || VN_IS(nodep, OneHot) || VN_IS(nodep, OneHot0)) {
+            // Built as a new variable of the problem, which a constraint defines
+            if (m_levels) {
+                unsupported(nodep, nodep->prettyOperatorName()
+                                       + " in a 'foreach' or reduction over a dynamic array");
+                return false;
+            }
+        }
+        if (const AstCountBits* const countp = VN_CAST(nodep, CountBits)) {
+            for (const AstNodeExpr* const ctrlp :
+                 {countp->rhsp(), countp->thsp(), countp->fhsp()}) {
+                if (!VN_IS(ctrlp, Const)) {
+                    unsupported(ctrlp, "'$countbits' control that is not a constant");
+                    return false;
+                }
+            }
+        }
         if (VN_IS(nodep, Pow) || VN_IS(nodep, PowSS) || VN_IS(nodep, PowSU)
             || VN_IS(nodep, PowUS)) {
             // A constant exponent, or 2 ** n

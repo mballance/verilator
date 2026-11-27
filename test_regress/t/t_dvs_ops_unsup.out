@@ -1,0 +1,18 @@
+%Error: t/t_dvs_ops_unsup.v:11:32: Unsupported: operator COUNTONES in a 'foreach' or reduction over a dynamic array with --solver-dvs
+                                 : ... note: In instance 't'
+   11 |   constraint c {foreach (q[i]) $countones(q[i]) == 1;}
+      |                                ^~~~~~~~~~
+        ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
+%Error: t/t_dvs_ops_unsup.v:16:36: Unsupported: operator ONEHOT in a 'foreach' or reduction over a dynamic array with --solver-dvs
+                                 : ... note: In instance 't'
+   16 |   constraint c {q.sum() with (int'($onehot(item))) == 2;}
+      |                                    ^~~~~~~
+%Error: t/t_dvs_ops_unsup.v:22:31: Unsupported: '$countbits' control that is not a constant with --solver-dvs
+                                 : ... note: In instance 't'
+   22 |   constraint c {$countbits(x, b) == 1;}
+      |                               ^
+%Error: t/t_dvs_ops_unsup.v:28:19: Unsupported: '**' with an exponent that is not a constant, other than of a base of 2 with --solver-dvs
+                                 : ... note: In instance 't'
+   28 |   constraint c {3 ** y == x;}
+      |                   ^~
+%Error: Exiting due to

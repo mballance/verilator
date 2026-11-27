@@ -856,6 +856,57 @@ class DvsProblemBuilder final {
                                         lo.width),
                 hi.width + lo.width, false, false};
     }
+    // A new random variable of the problem only, which a constraint defines, and the call
+    // passes a temporary for
+    Value newAuxVar(AstNodeExpr* nodep, uint32_t width, bool isSigned) {
+        AstConst* const zerop = new AstConst{nodep->fileline(), AstConst::WidthedValue{},
+                                             static_cast<int>(width), 0};
+        newTempp(zerop, "aux" + std::to_string(m_varInfos.size()),
+                 nodep->findBitDType(width, width, VSigning::fromBool(isSigned)));
+        VL_DO_DANGLING(zerop->deleteTree(), zerop);
+        return varValue(newVar(width, isSigned, false));
+    }
+    // $countones(argp) or $clog2(argp) of nodep, as a new variable of the width and
+    // signedness: dv-solve defines a variable by one of a variable (EXPR_COUNTONES,
+    // EXPR_CLOG2), which V3SolverDvsCheck allows outside loops over dynamic arrays only
+    Value bitFunction(AstNodeExpr* nodep, AstNodeExpr* argp, bool clog2, uint32_t width,
+                      bool isSigned) {
+        if (m_levels) {
+            unsupported(nodep, nodep->prettyOperatorName()
+                                   + " in a 'foreach' or reduction over a dynamic array");
+            return constant(0, width, isSigned);
+        }
+        // A variable read as is, else a new one equal to argp
+        Value operand = expr(argp);
+        if (!VN_IS(argp, VarRef)) {
+            const Value arg = asUnsigned(operand);
+            operand = newAuxVar(argp, arg.width, false);
+            addHard(binary(DVS_BIN_EQ, operand, arg, true).expr, nodep->fileline());
+        }
+        const Value result = newAuxVar(nodep, width, isSigned);
+        addHard(clog2 ? dvs_builder_expr_clog2(m_builderp, result.expr, operand.expr)
+                      : dvs_builder_expr_countones(m_builderp, result.expr, operand.expr),
+                nodep->fileline());
+        return result;
+    }
+    // $countbits(x, control...): the ones, the zeros (the width less the ones), or both, of
+    // the constant controls (IEEE 1800-2023 20.9); 2-state, so 'x and 'z count nothing
+    Value countBits(AstCountBits* nodep) {
+        bool ones = false;
+        bool zeros = false;
+        for (AstNodeExpr* const ctrlp : {nodep->rhsp(), nodep->thsp(), nodep->fhsp()}) {
+            const V3Number& num = VN_AS(ctrlp, Const)->num();
+            ones = ones || num.bitIs1(0);
+            zeros = zeros || num.bitIs0(0);
+        }
+        const uint32_t width = nodep->width();
+        const uint32_t argWidth = nodep->lhsp()->width();
+        if (ones && zeros) return constant(argWidth, width, nodep->isSigned());
+        if (!ones && !zeros) return constant(0, width, nodep->isSigned());
+        const Value count = bitFunction(nodep, nodep->lhsp(), false, width, nodep->isSigned());
+        if (ones) return count;
+        return binary(DVS_BIN_SUB, constant(argWidth, width, count.isSigned), count, false);
+    }
     // base ** exponent (IEEE 1800-2023 11.4.3) of a constant exponent, or of a base of 2;
     // operands of the signedness of the operator, the base of the result's width
     Value power(AstNodeBiop* nodep) {
@@ -1193,6 +1244,31 @@ class DvsProblemBuilder final {
             }
             if (inWidth == width) return bits;
             return concat(constant(0, width - inWidth, false), bits);
+        }
+        case VNType::RedXor: {
+            // The XOR of the bits
+            const Value lhs = asUnsigned(expr(VN_AS(nodep, RedXor)->lhsp()));
+            Value result{dvs_builder_expr_extract(m_builderp, lhs.expr, 0, 0), 1, false, false};
+            for (uint32_t i = 1; i < lhs.width; ++i) {
+                const Value bit{dvs_builder_expr_extract(m_builderp, lhs.expr, i, i), 1, false,
+                                false};
+                result = binary(DVS_BIN_BXOR, result, bit, false);
+            }
+            return result;
+        }
+        case VNType::CountOnes:
+            return bitFunction(nodep, VN_AS(nodep, CountOnes)->lhsp(), false, width,
+                               nodep->isSigned());
+        case VNType::CLog2:
+            return bitFunction(nodep, VN_AS(nodep, CLog2)->lhsp(), true, width, nodep->isSigned());
+        case VNType::CountBits: return countBits(VN_AS(nodep, CountBits));
+        case VNType::OneHot:  // FALLTHRU
+        case VNType::OneHot0: {
+            // One bit set, or at most one
+            const Value count
+                = bitFunction(nodep, VN_AS(nodep, NodeUniop)->lhsp(), false, 32, false);
+            return binary(VN_IS(nodep, OneHot) ? DVS_BIN_EQ : DVS_BIN_LTE, count,
+                          constant(1, 32, false), true);
         }
         case VNType::Pow:  // FALLTHRU
         case VNType::PowSS:  // FALLTHRU
@@ -1939,9 +2015,12 @@ bool dvsIsMappable(const AstNodeExpr* nodep) {
     case VNType::Add:
     case VNType::And:
     case VNType::ArraySel:
+    case VNType::CLog2:
     case VNType::Concat:
     case VNType::Cond:
     case VNType::Const:
+    case VNType::CountBits:
+    case VNType::CountOnes:
     case VNType::Div:
     case VNType::DivS:
     case VNType::Eq:
@@ -1972,6 +2051,8 @@ bool dvsIsMappable(const AstNodeExpr* nodep) {
     case VNType::NeqCase:
     case VNType::NeqWild:
     case VNType::Not:
+    case VNType::OneHot:
+    case VNType::OneHot0:
     case VNType::Or:
     case VNType::Pow:
     case VNType::PowSS:
@@ -1979,6 +2060,7 @@ bool dvsIsMappable(const AstNodeExpr* nodep) {
     case VNType::PowUS:
     case VNType::RedAnd:
     case VNType::RedOr:
+    case VNType::RedXor:
     case VNType::Replicate:
     case VNType::Sel:
     case VNType::ShiftL:
