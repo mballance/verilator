@@ -12,6 +12,8 @@ import os
 import vltest_bootstrap
 
 test.scenarios('vlt')
+# Tests the SMT back-end specifically
+test.verilator_flags3 += ['--solver-smt']
 test.top_filename = "t/t_randomize_solver_fault.v"
 
 if not test.have_solver:

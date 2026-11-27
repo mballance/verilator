@@ -10,6 +10,8 @@
 import vltest_bootstrap
 
 test.scenarios('simulator')
+# Tests the SMT back-end specifically
+test.verilator_flags3 += ['--solver-smt']
 
 if not test.have_solver:
     test.skip("No constraint solver installed")

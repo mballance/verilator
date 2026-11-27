@@ -10,6 +10,8 @@
 import vltest_bootstrap
 
 test.scenarios('vlt')
+# Tests the SMT back-end specifically
+test.verilator_flags3 += ['--solver-smt']
 
 test.lint(fails=True, expect_filename=test.golden_filename)
 
