@@ -6,7 +6,8 @@
 # SPDX-FileCopyrightText: 2026 Wilson Snyder
 # SPDX-License-Identifier: LGPL-3.0-only OR Artistic-2.0
 
-# VL_CHECK_DV_SOLVE: handle --with-dv-solve[=no|yes|PREFIX]
+# VL_CHECK_DV_SOLVE: handle --with-dv-solve[=no|yes|PREFIX] and
+# --with-default-solver=smt|dvs
 #
 # Finds dv-solve with pkg-config (searching PREFIX first, if given), or
 # without pkg-config in PREFIX. On success, defines HAVE_DV_SOLVE, with
@@ -69,4 +70,24 @@ AS_IF([test "x$with_dv_solve" != xno], [
 AC_SUBST(CFG_CXXFLAGS_DVS)
 AC_SUBST(CFG_LIBS_DVS)
 AC_SUBST(CFG_DV_SOLVE_ROOT)
+
+# --with-default-solver=smt|dvs: the back-end used when neither --solver-smt
+# nor --solver-dvs is given. dvs needs --with-dv-solve.
+AC_ARG_WITH([default-solver],
+            [AS_HELP_STRING([--with-default-solver=smt|dvs],
+                            [default constraint solver back-end, selected
+                             when neither --solver-smt nor --solver-dvs is
+                             given (default is smt)])],
+            [], [with_default_solver=smt])
+AC_MSG_CHECKING([for the default constraint solver back-end])
+AS_CASE([$with_default_solver],
+  [smt], [],
+  [dvs], [
+    AS_IF([test "x$with_dv_solve" = xno],
+          [AC_MSG_ERROR([--with-default-solver=dvs needs --with-dv-solve])])
+    AC_DEFINE([VL_DEFAULT_SOLVER_DVS], [1],
+              [Defined if --solver-dvs is the default constraint solver back-end])
+  ],
+  [AC_MSG_ERROR([--with-default-solver must be smt or dvs, not '$with_default_solver'])])
+AC_MSG_RESULT([$with_default_solver])
 ])

@@ -55,6 +55,7 @@
 
 #ifdef HAVE_DV_SOLVE
 
+#include "V3SolverDvs.h"
 #include "V3SolverDvsBuild.h"
 
 #include <set>
@@ -92,7 +93,7 @@ class DvsCheckVisitor final : public VNVisitorConst {
     // METHODS
     void unsupported(const AstNode* nodep, const std::string& what) {
         m_supported = false;
-        nodep->v3error("Unsupported: " << what << " with --solver-dvs");
+        nodep->v3error("Unsupported: " << what << dvsUnsupportedWith());
     }
     void checkRandVar(const AstNode* refp, const AstVar* varp) {
         if (m_inlinePart && VN_IS(refp, VarRef) && isDynArray(varp->dtypep())) {

@@ -53,11 +53,12 @@
 
 #include "V3PchAstNoMT.h"  // VL_MT_DISABLED_CODE_UNIT
 
+#include "V3SolverDvs.h"
+
 #ifdef HAVE_DV_SOLVE
 
 #include "V3MemberMap.h"
 #include "V3SolverBackend.h"
-#include "V3SolverDvs.h"
 #include "V3SolverDvsBuild.h"
 
 #include <dv_solve/dvs_writer.h>
@@ -408,7 +409,8 @@ public:
         // A class with rand class handles is refused by the front end
         if (extendedWithConstraints(classp)) {
             classp->v3error("Unsupported: randomize(null) on a handle of a class that a class"
-                            " with constraints extends with --solver-dvs");
+                            " with constraints extends"
+                            << dvsUnsupportedWith());
             return new AstConst{classp->fileline(), AstConst::BitFalseErroring{}};
         }
         return newResultp(classSite(classp, classp->fileline(), true), funcp, false);
@@ -449,3 +451,8 @@ uint32_t dvSolveFormatVersion() { return DVS_PROBLEM_FORMAT_VERSION; }
 uint32_t dvSolveFormatVersion() { return 0; }
 
 #endif  // HAVE_DV_SOLVE
+
+std::string dvsUnsupportedWith() {
+    if (v3Global.opt.solverBackendSet()) return " with --solver-dvs";
+    return " with --solver-dvs (the default back-end; use --solver-smt)";
+}

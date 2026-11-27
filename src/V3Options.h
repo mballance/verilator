@@ -204,11 +204,17 @@ class VSolverBackend final {
     // Constraint solver back-end selected by --solver-smt or --solver-dvs
 public:
     enum en : uint8_t {
-        SMT = 0,  // SMT-LIB2 solver run as a subprocess (default)
+        SMT = 0,  // SMT-LIB2 solver run as a subprocess
         DVS,  // dv-solve library
     } m_e;
+    // The default, from configure --with-default-solver
     VSolverBackend()
+#ifdef VL_DEFAULT_SOLVER_DVS
+        : m_e{DVS} {}
+#else
         : m_e{SMT} {}
+#endif
+    const char* ascii() const { return m_e == DVS ? "dvs" : "smt"; }
     // cppcheck-suppress noExplicitConstructor
     constexpr VSolverBackend(en _e)
         : m_e{_e} {}
@@ -728,6 +734,7 @@ public:
     int replicationLimit() const { return m_replicationLimit; }
     VOptionBool skipIdentical() const { return m_skipIdentical; }
     VSolverBackend solverBackend() const { return m_solverBackend; }
+    bool solverBackendSet() const { return m_solverBackendSet; }
     bool stopFail() const { return m_stopFail; }
     int threads() const VL_MT_SAFE { return m_threads; }
     int threadsMaxMTasks() const { return m_threadsMaxMTasks; }

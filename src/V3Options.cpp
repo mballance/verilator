@@ -939,6 +939,8 @@ string V3Options::getSupported(const string& var) {
         return "1";
     } else if (var == "DV_SOLVE" && dvSolveFormatVersion()) {
         return "1";
+    } else if (var == "DV_SOLVE_DEFAULT" && VSolverBackend{} == VSolverBackend::DVS) {
+        return "1";
         // cppcheck-suppress knownConditionTrueFalse
     } else if (var == "SYSTEMC" && systemCFound()) {
         return "1";
@@ -2407,6 +2409,7 @@ void V3Options::showVersion(bool verbose) {
     cout << "Summary of configuration:\n";
     cout << "  Compiled in defaults if not in environment:\n";
     cout << "    DV_SOLVE_ROOT      = " << DEFENV_DV_SOLVE_ROOT << "\n";
+    cout << "    Solver back-end    = " << VSolverBackend{}.ascii() << "\n";
     cout << "    SYSTEMC            = " << DEFENV_SYSTEMC << "\n";
     cout << "    SYSTEMC_ARCH       = " << DEFENV_SYSTEMC_ARCH << "\n";
     cout << "    SYSTEMC_INCLUDE    = " << DEFENV_SYSTEMC_INCLUDE << "\n";
@@ -2442,6 +2445,7 @@ void V3Options::showVersion(bool verbose) {
     if (dvSolveFormatVersion()) {
         cout << "    DV_SOLVE problem format version = " << dvSolveFormatVersion() << "\n";
     }
+    cout << "    DV_SOLVE_DEFAULT   = " << getSupported("DV_SOLVE_DEFAULT") << "\n";
     cout << "    SYSTEMC            = " << getSupported("SYSTEMC") << "\n";
     cout << "    TSAN               = " << getSupported("TSAN") << "\n";
 }

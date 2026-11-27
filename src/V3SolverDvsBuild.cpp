@@ -134,6 +134,7 @@
 #include "V3ConstPool.h"
 #include "V3File.h"
 #include "V3SolverBackend.h"
+#include "V3SolverDvs.h"
 #include "V3SolverDvsBuild.h"
 
 #include <map>
@@ -237,7 +238,7 @@ class DvsProblemBuilder final {
     void unsupported(AstNode* nodep, const std::string& what) {
         if (m_failed) return;
         m_failed = true;
-        nodep->v3error("Unsupported: " << what << " with --solver-dvs");
+        nodep->v3error("Unsupported: " << what << dvsUnsupportedWith());
     }
     static std::string location(FileLine* flp) {
         return VIdProtect::protect(flp->filename()) + ":" + std::to_string(flp->lineno());

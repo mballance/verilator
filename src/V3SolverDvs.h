@@ -20,11 +20,16 @@
 #include "config_build.h"
 #include "verilatedos.h"
 
+#include <string>
+
 class V3SolverBackend;
 
 // Create the dv-solve back-end; only built when configured --with-dv-solve
 V3SolverBackend* newV3SolverDvs() VL_MT_DISABLED;
 // Problem format version of the dv-solve back-end, 0 if 'verilator_bin' is built without it
 uint32_t dvSolveFormatVersion() VL_PURE;
+// Ends an 'Unsupported: ...' message: " with --solver-dvs", and when dv-solve is
+// only the configured default, how to use the SMT back-end instead
+std::string dvsUnsupportedWith() VL_MT_DISABLED;
 
 #endif  // Guard
