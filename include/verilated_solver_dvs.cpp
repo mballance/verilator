@@ -214,6 +214,7 @@ public:
             VL_WARN_MT("", 0, "", msg.c_str());
             return false;
         }
+        if (!Verilated::threadContextp()->warnUnsatConstr()) return false;
         // There is no unsat core yet: list all the hard constraints of the site
         std::string msg
             = "UNSATCONSTR: " + constraints[0] + ": Unsatisfied constraints in randomize() call";
