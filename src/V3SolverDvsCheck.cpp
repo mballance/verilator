@@ -111,7 +111,7 @@ class DvsCheckVisitor final : public VNVisitorConst {
                               " rand class handles, or extended with constraints");
             return;
         }
-        const std::string why = dvsRandVarUnsupported(varp);
+        const std::string why = dvsRandVarUnsupported(varp, m_part);
         if (!why.empty()) unsupported(refp, why);
     }
     // The value nodep selects an element or a member of an unpacked struct of: the value

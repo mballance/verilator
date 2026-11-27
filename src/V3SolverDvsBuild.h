@@ -61,8 +61,9 @@ struct DvsSite final {
 // The value of nodep, if it is a constant expression, as a new node; else nullptr
 AstConst* dvsNewConstp(AstNodeExpr* nodep) VL_MT_DISABLED;
 
-// Why the builder cannot solve random variable varp, or "" if it can
-std::string dvsRandVarUnsupported(const AstVar* varp) VL_MT_DISABLED;
+// Why the builder cannot solve random variable varp, or "" if it can; if part, in the part of
+// a class (DvsSite::part)
+std::string dvsRandVarUnsupported(const AstVar* varp, bool part) VL_MT_DISABLED;
 
 // The unpacked struct that dtypep is, or is an unpacked array of; else nullptr
 const AstStructDType* dvsUnpackedStructp(const AstNodeDType* dtypep) VL_MT_DISABLED;

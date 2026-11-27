@@ -109,10 +109,14 @@
                               : ... note: In instance 't'
   103 |     return {a, 72'd1};
       |            ^
-%Error: t/t_dvs_unsup.v:110:17: Unsupported: randc variable in a constraint with --solver-dvs (the default back-end; use --solver-smt)
+%Error: t/t_dvs_unsup.v:110:26: Unsupported: randc dynamic array, queue or associative array with --solver-dvs (the default back-end; use --solver-smt)
                               : ... note: In instance 't'
-  110 |   constraint c {x < 10;}
-      |                 ^
+  110 |   constraint c {foreach (x[i]) x[i] < 10;}
+      |                          ^
+%Error: t/t_dvs_unsup.v:110:32: Unsupported: randc dynamic array, queue or associative array with --solver-dvs (the default back-end; use --solver-smt)
+                              : ... note: In instance 't'
+  110 |   constraint c {foreach (x[i]) x[i] < 10;}
+      |                                ^
 %Error: t/t_dvs_unsup.v:117:14: Unsupported: rand_mode() or randomize() arguments for a constrained static variable, dynamic array or queue with --solver-dvs (the default back-end; use --solver-smt)
                               : ... note: In instance 't'
   117 |     foreach (d[i]) d[i] < 10;

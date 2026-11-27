@@ -56,6 +56,28 @@ struct VlDvsSlot final {
 };
 
 //=============================================================================
+// VlDvsRandc
+
+/// The randc cycles of an object (IEEE 1800-2023 18.4.2), a member of the base-most class of
+/// a class with a randomize site that solves randc variables. dv-solve keeps the cycles in the
+/// handle of a problem, so the object opens a handle of its own of each such site. A copy of
+/// the object starts new cycles.
+class VlDvsRandc final {
+public:
+    struct Handles;  // The handles of the object, by problem image
+
+private:
+    Handles* m_handlesp = nullptr;  // Opened on the first solve
+
+public:
+    VlDvsRandc() = default;
+    VlDvsRandc(const VlDvsRandc&) {}
+    VlDvsRandc& operator=(const VlDvsRandc&) { return *this; }
+    ~VlDvsRandc();
+    Handles*& handlesr() { return m_handlesp; }
+};
+
+//=============================================================================
 // VlDvsSite
 
 /// Solving of the dv-solve problems of a model. Each randomize site is a problem
@@ -68,9 +90,11 @@ public:
     /// source text of each hard constraint, 'nConstraints' strings in all. Array i of the
     /// problem is arrays[i], of nArrays. On success write the random variables and return
     /// true; otherwise write nothing, warn, and return false.
+    /// If randcp is not nullptr, the problem is solved on the object's handle of it, which
+    /// keeps the object's randc cycles; else on one handle of the model.
     static bool solve(VlRNG& rng, const CData* imagep, size_t size, const IData* infos,
                       const std::string* constraints, size_t nConstraints, void* const* varps,
-                      const VlDvsArray* arrays, size_t nArrays);
+                      const VlDvsArray* arrays, size_t nArrays, VlDvsRandc* randcp = nullptr);
 };
 
 //=============================================================================
@@ -300,10 +324,9 @@ constexpr std::size_t vlDvsSlots() {
 
 /// Solve the problem of a randomize site, see VlDvsSite::solve
 template <std::size_t N_Image, std::size_t N_Infos, std::size_t N_Constraints, typename... T_Vars>
-bool VL_DVS_SOLVE_RNG(VlRNG& rng, const VlUnpacked<CData, N_Image>& image,
-                      const VlUnpacked<IData, N_Infos>& infos,
-                      const VlUnpacked<std::string, N_Constraints>& constraints,
-                      T_Vars&&... vars) {
+bool vlDvsSolve(VlRNG& rng, VlDvsRandc* randcp, const VlUnpacked<CData, N_Image>& image,
+                const VlUnpacked<IData, N_Infos>& infos,
+                const VlUnpacked<std::string, N_Constraints>& constraints, T_Vars&&... vars) {
     static_assert(vlDvsCount<T_Vars...>() == N_Infos, "One entry per variable");
     static_assert(vlDvsSlots<T_Vars...>() == 0, "No slots");
     constexpr std::size_t nArrays = vlDvsArrays<T_Vars...>();
@@ -316,11 +339,21 @@ bool VL_DVS_SOLVE_RNG(VlRNG& rng, const VlUnpacked<CData, N_Image>& image,
     (void)std::initializer_list<int>{
         (VlDvsVars<typename std::decay<T_Vars>::type>::addrs(vars, varpr, arrayr, slotr), 0)...};
     return VlDvsSite::solve(rng, image.data(), N_Image, infos.data(), constraints.data(),
-                            N_Constraints, varps, arrays, nArrays);
+                            N_Constraints, varps, arrays, nArrays, randcp);
+}
+template <std::size_t N_Image, std::size_t N_Infos, std::size_t N_Constraints, typename... T_Vars>
+bool VL_DVS_SOLVE_RNG(VlRNG& rng, const VlUnpacked<CData, N_Image>& image,
+                      const VlUnpacked<IData, N_Infos>& infos,
+                      const VlUnpacked<std::string, N_Constraints>& constraints,
+                      T_Vars&&... vars) {
+    return vlDvsSolve(rng, nullptr, image, infos, constraints, vars...);
 }
 
 /// Solve the problem of a randomize site of a class, using the RNG of the object
 #define VL_DVS_SOLVE(...) VL_DVS_SOLVE_RNG(__Vm_rng, __VA_ARGS__)
+/// Solve the problem of a randomize site of a class with randc variables, keeping the randc
+/// cycles of the object in 'randc' (VlDvsRandc), using the RNG of the object
+#define VL_DVS_SOLVE_RANDC(randc, ...) vlDvsSolve(__Vm_rng, &(randc), __VA_ARGS__)
 
 /// Solve the problem of a std::randomize() with {...} site, seeded from the generator of
 /// std::randomize() 'stdrand'

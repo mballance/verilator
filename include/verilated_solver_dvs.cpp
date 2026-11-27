@@ -123,10 +123,10 @@ public:
         static VlDvsHandles s_handles;
         return s_handles;
     }
-    // The handle of image, opened on first use
-    Handle& handle(const CData* imagep, size_t size) VL_MT_SAFE_EXCLUDES(m_mutex) {
-        const VerilatedLockGuard lock{m_mutex};
-        std::unique_ptr<Handle>& handlepr = m_handles[imagep];
+    // The handle of image in handles, opened on first use
+    static Handle& handle(std::unordered_map<const CData*, std::unique_ptr<Handle>>& handles,
+                          const CData* imagep, size_t size) {
+        std::unique_ptr<Handle>& handlepr = handles[imagep];
         if (VL_UNLIKELY(!handlepr)) {
             dvs_handle_t* const handlep = dvs_handle_new(imagep, size);
             // dv-solve checks the image, including its format version
@@ -139,10 +139,15 @@ public:
         }
         return *handlepr;
     }
+    // The handle of image, opened on first use
+    Handle& handle(const CData* imagep, size_t size) VL_MT_SAFE_EXCLUDES(m_mutex) {
+        const VerilatedLockGuard lock{m_mutex};
+        return handle(m_handles, imagep, size);
+    }
     bool solve(VlRNG& rng, const CData* imagep, size_t size, const IData* infos,
                const std::string* constraints, size_t nConstraints, void* const* varps,
-               const VlDvsArray* arrays, size_t nArrays) {
-        Handle& handle = this->handle(imagep, size);
+               const VlDvsArray* arrays, size_t nArrays, VlDvsRandc* randcp) {
+        Handle& handle = randcp ? randcHandle(*randcp, imagep, size) : this->handle(imagep, size);
         const VerilatedLockGuard lock{handle.m_mutex};
         const uint32_t nVars = dvs_handle_n_vars(handle.m_handlep);
         if (VL_UNLIKELY(dvs_handle_n_arrays(handle.m_handlep) != nArrays)) {
@@ -231,16 +236,35 @@ public:
         return false;
     }
     VerilatedMutex& partsMutex() VL_RETURN_CAPABILITY(m_partsMutex) { return m_partsMutex; }
+    // The handle of image of the object whose randc cycles are randc, opened on first use
+    static Handle& randcHandle(VlDvsRandc& randc, const CData* imagep, size_t size);
 };
+
+//======================================================================
+// VlDvsRandc
+
+struct VlDvsRandc::Handles final {
+    std::unordered_map<const CData*, std::unique_ptr<VlDvsHandles::Handle>> m_handles;
+};
+
+VlDvsRandc::~VlDvsRandc() { delete m_handlesp; }
+
+VlDvsHandles::Handle& VlDvsHandles::randcHandle(VlDvsRandc& randc, const CData* imagep,
+                                                size_t size) {
+    // The object's handles are used by its randomize() calls only, which do not overlap
+    VlDvsRandc::Handles*& handlespr = randc.handlesr();
+    if (!handlespr) handlespr = new VlDvsRandc::Handles;
+    return handle(handlespr->m_handles, imagep, size);
+}
 
 //======================================================================
 // VlDvsSite
 
 bool VlDvsSite::solve(VlRNG& rng, const CData* imagep, size_t size, const IData* infos,
                       const std::string* constraints, size_t nConstraints, void* const* varps,
-                      const VlDvsArray* arrays, size_t nArrays) {
+                      const VlDvsArray* arrays, size_t nArrays, VlDvsRandc* randcp) {
     return VlDvsHandles::instance().solve(rng, imagep, size, infos, constraints, nConstraints,
-                                          varps, arrays, nArrays);
+                                          varps, arrays, nArrays, randcp);
 }
 
 //======================================================================

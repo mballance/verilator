@@ -174,7 +174,7 @@ bool isDynArray(const AstNodeDType* dtypep) {
 // Whether varp is in the layout of the part of its class (exported)
 bool isLayoutVar(const AstVar* varp) {
     return varp->rand().isRandomizable() && !isDynArray(varp->dtypep())
-           && !dvsUnpackedStructp(varp->dtypep()) && dvsRandVarUnsupported(varp).empty();
+           && !dvsUnpackedStructp(varp->dtypep()) && dvsRandVarUnsupported(varp, true).empty();
 }
 
 //######################################################################
@@ -255,6 +255,7 @@ class DvsProblemBuilder final {
     // Members of unpacked structs that the constraints read of a random variable
     std::set<const AstMemberDType*> m_readMembers;
     bool m_failed = false;  // An unsupported construct was reported
+    bool m_randc = false;  // A random variable is randc: the object keeps its cycles
 
     // METHODS
     void unsupported(AstNode* nodep, const std::string& what) {
@@ -300,6 +301,14 @@ class DvsProblemBuilder final {
         if (!pair.second) return pair.first->second;
         if (m_ownVars) varp->user3(true);
         addVars({varp, false}, varp->dtypep(), true, m_site.checkOnly, true);
+        // dv-solve keeps the cycle of each element of a randc variable (IEEE 1800-2023
+        // 18.4.2), which is at most 64 bits wide (dvsRandVarUnsupported)
+        if (varp->isRandC() && !m_site.checkOnly) {
+            for (uint32_t id = pair.first->second; id < m_varInfos.size(); ++id) {
+                dvs_builder_set_var_kind(m_builderp, id, DVS_VAR_RANDC);
+            }
+            m_randc = true;
+        }
         const RandomizeMode mode = {.asUQuad = varp->user1()};
         if (mode.usesMode && !m_site.checkOnly) m_modeVars.push_back(varp);
         return pair.first->second;
@@ -1953,7 +1962,7 @@ public:
         // solves none of the object's variables.
         if (classp && !m_site.checkOnly && !m_site.inlinePart) {
             classp->foreachMember([&](AstClass*, AstVar* varp) {
-                if (!varp->user3() || !dvsRandVarUnsupported(varp).empty()) return;
+                if (!varp->user3() || !dvsRandVarUnsupported(varp, m_site.part).empty()) return;
                 if (isDynArray(varp->dtypep())) {
                     randArrayId(varp);
                 } else {
@@ -2029,6 +2038,24 @@ public:
         if (!valid) unsupported(sitep, "constraints dv-solve cannot solve ("s + why + ")");
         return image;
     }
+    // The randc cycles of the object (VlDvsRandc), a member of the base-most class of the
+    // site's, made on first use
+    AstVar* randcVarp() {
+        static const char* const name = "__Vdvs_randc";
+        AstClass* const classp = m_site.classp->baseMostClassp();
+        for (AstNode* itemp = classp->membersp(); itemp; itemp = itemp->nextp()) {
+            AstVar* const varp = VN_CAST(itemp, Var);
+            if (varp && varp->name() == name) return varp;
+        }
+        FileLine* const flp = classp->fileline();
+        AstCDType* const dtypep = new AstCDType{flp, "VlDvsRandc"};
+        v3Global.rootp()->typeTablep()->addTypesp(dtypep);
+        AstVar* const varp = new AstVar{flp, VVarType::MEMBER, name, dtypep};
+        varp->isInternal(true);
+        varp->user2p(classp);
+        classp->addMembersp(varp);
+        return varp;
+    }
     // The solver call of the site, or nullptr if it is not supported
     AstNodeExpr* newSolveCallp() {
         const std::vector<uint8_t> image = newImage();
@@ -2040,6 +2067,11 @@ public:
             // VL_DVS_SOLVE_STD draws its seed from the std::randomize() generator
             callp = new AstCFuncHard{flp, VCFunction::DVS_SOLVE_STD,
                                      new AstVarRef{flp, m_site.stdrandp, VAccess::READWRITE}};
+        } else if (m_randc) {
+            // VL_DVS_SOLVE_RANDC solves on the object's handle, which keeps its randc cycles
+            callp = new AstCFuncHard{flp, VCFunction::DVS_SOLVE_RANDC,
+                                     newArgRefp(flp, {randcVarp(), false}, VAccess::READWRITE)};
+            m_site.classp->baseMostClassp()->needRNG(true);
         } else {
             // VL_DVS_SOLVE draws its seed from the object's RNG
             callp = new AstCFuncHard{flp, VCFunction::DVS_SOLVE};
@@ -2216,7 +2248,7 @@ static std::string structUnsupported(const AstNodeDType* dtypep) {
     return "";
 }
 
-std::string dvsRandVarUnsupported(const AstVar* varp) {
+std::string dvsRandVarUnsupported(const AstVar* varp, bool part) {
     const RandomizeMode mode = {.asUQuad = varp->user1()};
     // An unpacked array is solved element by element, a dynamic array or queue as an array
     const AstNodeDType* dtypep = varp->dtypep()->skipRefp();
@@ -2243,7 +2275,12 @@ std::string dvsRandVarUnsupported(const AstVar* varp) {
             dtypep = adtypep->subDTypep()->skipRefp();
         }
     }
-    if (varp->isRandC()) return "randc variable in a constraint";
+    if (varp->isRandC()) {
+        // dv-solve keeps randc cycles in the handle of a problem solved alone
+        if (part) return "randc variable in a constraint across objects";
+        if (isDynArray(varp->dtypep())) return "randc dynamic array, queue or associative array";
+        if (dtypep->width() > VL_QUADSIZE) return "randc variable wider than 64 bits";
+    }
     if (mode.usesMode && (varp->lifetime().isStatic() || isDynArray(varp->dtypep()))) {
         return "rand_mode() or randomize() arguments for a constrained static variable, dynamic"
                " array or queue";
