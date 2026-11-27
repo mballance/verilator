@@ -37,7 +37,8 @@
 // at most 64 bits, and arrays of them as 'inside' set members; in a 'foreach'
 // over one, the integral members of the elements of a dynamic array or queue
 // of unpacked structs or class handles that is not random ('q[i].m'); the
-// operators of dvsIsMappable(); 'if' constraints and implications; soft
+// operators of dvsIsMappable(), '**' of a constant exponent or of a base of
+// 2; 'if' constraints and implications; soft
 // constraints; 'dist', with values and weights read before the call, under
 // conditions that read no random variable; 'unique' outside conditions and
 // constraint_mode() blocks; 'solve before'. In the part of a class, also
@@ -285,6 +286,29 @@ class DvsCheckVisitor final : public VNVisitorConst {
             return argp && argp->index() && m_dynItem;
         });
     }
+    // An operator of dvsIsMappable() that V3SolverDvsBuild maps in some cases only: whether
+    // nodep is one of them (reported if not)
+    bool checkOperator(const AstNodeExpr* nodep) {
+        if (VN_IS(nodep, Pow) || VN_IS(nodep, PowSS) || VN_IS(nodep, PowSU)
+            || VN_IS(nodep, PowUS)) {
+            // A constant exponent, or 2 ** n
+            const AstNodeBiop* const powp = VN_AS(nodep, NodeBiop);
+            if (!powp->rhsp()->user1()) {
+                if (AstConst* const expp = dvsNewConstp(powp->rhsp())) {
+                    VL_DO_DANGLING(expp->deleteTree(), expp);
+                    return true;
+                }
+            }
+            const AstConst* const basep = VN_CAST(powp->lhsp(), Const);
+            if (!basep || basep->num().isFourState() || basep->width() > VL_QUADSIZE
+                || basep->toUQuad() != 2) {
+                unsupported(nodep, "'**' with an exponent that is not a constant, other than"
+                                   " of a base of 2");
+                return false;
+            }
+        }
+        return true;
+    }
     void checkDist(AstDist* distp) {
         if (m_slotForeach) {
             unsupported(distp, "'dist' in a 'foreach' over an array of class handles");
@@ -495,6 +519,7 @@ class DvsCheckVisitor final : public VNVisitorConst {
                 unsupported(nodep, "operand wider than 64 bits in a constraint");
                 return;
             }
+            if (!checkOperator(nodep)) return;
             AstCMethodHard* const callp = VN_CAST(nodep, CMethodHard);
             if (callp && callp->method() == VCMethod::ARRAY_AT
                 && VN_IS(callp->dtypep()->skipRefp(), ClassRefDType)) {
@@ -553,6 +578,7 @@ class DvsCheckVisitor final : public VNVisitorConst {
             unsupported(nodep, "expression wider than 64 bits on random variables");
             return;
         }
+        if (!checkOperator(nodep)) return;
         if (AstCMethodHard* const callp = VN_CAST(nodep, CMethodHard)) {
             if (callp->method() == VCMethod::ARRAY_AT) {
                 checkElement(callp);

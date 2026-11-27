@@ -322,8 +322,8 @@
                               : ... note: In instance 't'
   510 |     foreach (q[i8]) q[i8] inside {q};
       |                           ^~~~~~
-%Error: t/t_dvs_unsup.v:517:17: Unsupported: operator COUNTONES on random variables with --solver-dvs
+%Error: t/t_dvs_unsup.v:517:20: Unsupported: '**' with an exponent that is not a constant, other than of a base of 2 with --solver-dvs
                               : ... note: In instance 't'
-  517 |   constraint c {$countones(x) inside {q};}
-      |                 ^~~~~~~~~~
+  517 |   constraint c {(x ** x) inside {q};}
+      |                    ^~
 %Error: Exiting due to

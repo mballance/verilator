@@ -512,9 +512,9 @@ class InsideDeep;
 endclass
 
 class InsidePin;
-  rand bit [7:0] x;
+  rand int x;
   int q[$];
-  constraint c {$countones(x) inside {q};}
+  constraint c {(x ** x) inside {q};}
 endclass
 
 module t;

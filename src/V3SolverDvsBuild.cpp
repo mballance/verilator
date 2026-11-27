@@ -856,6 +856,59 @@ class DvsProblemBuilder final {
                                         lo.width),
                 hi.width + lo.width, false, false};
     }
+    // base ** exponent (IEEE 1800-2023 11.4.3) of a constant exponent, or of a base of 2;
+    // operands of the signedness of the operator, the base of the result's width
+    Value power(AstNodeBiop* nodep) {
+        const bool baseSigned = VN_IS(nodep, PowSS) || VN_IS(nodep, PowSU);
+        const bool expSigned = VN_IS(nodep, PowSS) || VN_IS(nodep, PowUS);
+        const uint32_t width = nodep->width();
+        UASSERT_OBJ(nodep->lhsp()->width() == width, nodep, "Base not of the result's width");
+        AstConst* const expp = nodep->rhsp()->user1() ? nullptr : newBoundConstp(nodep->rhsp());
+        if (expp) {
+            const Value base
+                = baseSigned ? asSigned(expr(nodep->lhsp())) : asUnsigned(expr(nodep->lhsp()));
+            const V3Number num = expp->num();
+            VL_DO_DANGLING(expp->deleteTree(), expp);
+            if (expSigned && num.bitIs1(num.width() - 1)) {
+                // 1 of a base of 1, -1 or 1 of a signed base of -1 by the exponent's parity,
+                // else 0 (also of a base of 0, which is X, as the simulator gives)
+                Value result = constant(0, width, baseSigned);
+                if (baseSigned) {
+                    const Value minusOne = constant(VL_MASK_Q(width), width, true);
+                    const Value odd = constant(num.bitIs1(0) ? VL_MASK_Q(width) : 1, width, true);
+                    result = {dvs_builder_expr_ite(m_builderp,
+                                                   binary(DVS_BIN_EQ, base, minusOne, true).expr,
+                                                   odd.expr, result.expr),
+                              width, true, false};
+                }
+                const Value one = constant(1, width, baseSigned);
+                return {dvs_builder_expr_ite(m_builderp, binary(DVS_BIN_EQ, base, one, true).expr,
+                                             one.expr, result.expr),
+                        width, baseSigned, false};
+            }
+            // Square and multiply, wrapping to the width; 1 for an exponent of 0
+            Value result = constant(1, width, baseSigned);
+            Value square = base;
+            bool first = true;
+            for (uint64_t k = num.toUQuad(); k; k >>= 1) {
+                if (k & 1) {
+                    result = first ? square : binary(DVS_BIN_MUL, result, square, false);
+                    first = false;
+                }
+                if (k > 1) square = binary(DVS_BIN_MUL, square, square, false);
+            }
+            return result;
+        }
+        // 2 ** n: 1 << n, which is 0 once n reaches the width, and 0 for a negative n
+        const Value n = expr(nodep->rhsp());
+        const Value shifted
+            = binary(DVS_BIN_LSHIFT, constant(1, width, baseSigned), asUnsigned(n), false);
+        if (!expSigned) return shifted;
+        const Value negative = binary(DVS_BIN_LT, asSigned(n), constant(0, n.width, true), true);
+        return {dvs_builder_expr_ite(m_builderp, negative.expr,
+                                     constant(0, width, baseSigned).expr, shifted.expr),
+                width, baseSigned, false};
+    }
     // Values of nodep, a random variable, an element of a random array, or an unpacked array
     // of them, one per element in storage order
     std::vector<Value> values(AstNodeExpr* nodep) {
@@ -1141,6 +1194,10 @@ class DvsProblemBuilder final {
             if (inWidth == width) return bits;
             return concat(constant(0, width - inWidth, false), bits);
         }
+        case VNType::Pow:  // FALLTHRU
+        case VNType::PowSS:  // FALLTHRU
+        case VNType::PowSU:  // FALLTHRU
+        case VNType::PowUS: return power(biopp);
         case VNType::Concat: return concat(expr(biopp->lhsp()), expr(biopp->rhsp()));
         case VNType::Replicate: {
             AstReplicate* const repp = VN_AS(nodep, Replicate);
@@ -1916,6 +1973,10 @@ bool dvsIsMappable(const AstNodeExpr* nodep) {
     case VNType::NeqWild:
     case VNType::Not:
     case VNType::Or:
+    case VNType::Pow:
+    case VNType::PowSS:
+    case VNType::PowSU:
+    case VNType::PowUS:
     case VNType::RedAnd:
     case VNType::RedOr:
     case VNType::Replicate:
