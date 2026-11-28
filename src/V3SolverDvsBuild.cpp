@@ -33,8 +33,21 @@
 //    passed as one argument. A packed value wider than 64 bits (a vector or a
 //    packed struct) is one per 32-bit word, least significant first, as
 //    VlWide stores it; it is read through bit selects at constant positions,
-//    which select from its words. For a randomize(null) site they are STATE
-//    instead, so they are checked, not solved. One with a rand_mode() bit is
+//    which select from its words. Where the constraints read such a value
+//    otherwise (whole, an element of a dynamic array of them, a wide operand or
+//    expression), every value wider than 64 bits of the site is one variable
+//    instead, passed as its words (DVS_REF_WORDS), and dv-solve solves the
+//    problem on its bit-blast engine (dvsWideSite). That engine takes no soft
+//    constraints, 'dist' or randc variables, so a site with them, and the part
+//    of a class (whose layout is fixed), keep the words: a whole read is the
+//    concatenation of its words (as is a STATE value wider than 64 bits, of
+//    STATE words), and dv-solve narrows each expression over 64 bits to one of
+//    64 bits or less; dvs_problem_validate refuses one it cannot narrow
+//    (reported when the problem is validated). V3SolverDvsCheck reports a
+//    whole read in the part of a class, and the reads that need one variable
+//    (a 'dist' of it, 'unique', an element of a dynamic array). For a
+//    randomize(null) site they are STATE instead, so they are checked, not
+//    solved. One with a rand_mode() bit is
 //    still RAND, constrained to its value before the call (a STATE copy)
 //    while the bit is off, so randomize(args) needs nothing more.
 //    A random unpacked struct is one per element of each of its rand members
@@ -91,8 +104,25 @@
 // as is. Under a guard (the conditions of 'if' constraints and the enable of
 // its block), or reading values or weights before the call, it is a record
 // dv-solve evaluates on each call: the first added whose guard holds is used.
+// Its values and weights may also read random variables other than its own:
+// dv-solve solves those first, in a solve-order stage before the target's, and
+// refuses a 'dist' it cannot order so (reported when the problem is validated).
 // Its values are also a hard constraint, guarded; with all weights 0 neither
-// applies (as the SMT back-end).
+// applies (as the SMT back-end). An implication ending in a 'dist' ('c -> x dist
+// {...}') is a 'dist' under its conditions.
+// A 'dist' of an expression (a bit select, a member of a packed struct, an
+// import, a conditional...), or under a condition that depends on a random
+// variable, which dv-solve does not draw, is drawn through a new variable that
+// selects one of its items: the variable has a dv-solve dist over the indices of
+// the items, with their weights (a ':=' range's times its size); the target is
+// in the values of the item selected, a hard constraint under the guards; and
+// the variable is solved first (stage 1 of the solve order, the 'solve before'
+// stages after it), so it is chosen among the items that leave the constraints
+// satisfiable (IEEE 1800-2023 18.5.3); its values and weights are read before
+// the call, as a random variable read is not solved before that stage. In a
+// 'foreach' over a dynamic array, where there is no such variable per element,
+// only a 'dist' with one item of a positive weight is supported: its values, as
+// a hard constraint.
 //
 // An associative array is a problem array of its elements in key order, and a
 // STATE one of their keys; it is not resized. In a 'foreach' over it the loop
@@ -143,10 +173,16 @@
 #include "V3SolverDvs.h"
 #include "V3SolverDvsBuild.h"
 
+#include <limits>
 #include <map>
 #include <set>
 
+#include <dv_solve/dv_solve.h>  // DVS_HAS_*
 #include <dv_solve/dvs_writer.h>
+
+#if !defined(DVS_HAS_REF_WORDS) || !defined(DVS_HAS_DIST_RAND_READS)
+#error "dv-solve is too old: Verilator needs DVS_HAS_REF_WORDS and DVS_HAS_DIST_RAND_READS"
+#endif
 
 namespace {
 
@@ -175,6 +211,42 @@ bool isDynArray(const AstNodeDType* dtypep) {
 bool isLayoutVar(const AstVar* varp) {
     return varp->rand().isRandomizable() && !isDynArray(varp->dtypep())
            && !dvsUnpackedStructp(varp->dtypep()) && dvsRandVarUnsupported(varp, true).empty();
+}
+
+// Whether the constraints of the site read a value wider than 64 bits other than through
+// bit selects of a random variable (or a member of one): a wide operand or expression, or a
+// dynamic array of wide elements ('solve before' reads none)
+bool readsWide(const DvsSite& site) {
+    for (const DvsSite::Block& block : site.blocks) {
+        for (AstNode* itemp = block.itemsp; itemp; itemp = itemp->nextp()) {
+            if (VN_IS(itemp, ConstraintBefore)) continue;
+            std::set<const AstNode*> selected;  // Values read through bit selects
+            itemp->foreach([&](const AstSel* selp) {
+                for (const AstNode* fromp = selp->fromp();;) {
+                    if (const AstArraySel* const arraySelp = VN_CAST(fromp, ArraySel)) {
+                        selected.insert(fromp);
+                        fromp = arraySelp->fromp();
+                    } else if (const AstStructSel* const structSelp = VN_CAST(fromp, StructSel)) {
+                        selected.insert(fromp);
+                        fromp = structSelp->fromp();
+                    } else {
+                        if (VN_IS(fromp, VarRef) || VN_IS(fromp, MemberRef))
+                            selected.insert(fromp);
+                        break;
+                    }
+                }
+            });
+            if (itemp->exists([&](const AstNodeExpr* nodep) {
+                    if (!nodep->dtypep() || selected.count(nodep)) return false;
+                    const AstNodeDType* dtypep = nodep->dtypep()->skipRefp();
+                    if (isDynArray(dtypep)) dtypep = dtypep->subDTypep()->skipRefp();
+                    return dtypep->isIntegralOrPacked() && dtypep->width() > VL_QUADSIZE;
+                })) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 //######################################################################
@@ -256,6 +328,10 @@ class DvsProblemBuilder final {
     std::set<const AstMemberDType*> m_readMembers;
     bool m_failed = false;  // An unsupported construct was reported
     bool m_randc = false;  // A random variable is randc: the object keeps its cycles
+    bool m_randGuard = false;  // Under a condition that depends on a random variable
+    // A value wider than 64 bits is one problem variable (or array element), not its words
+    const bool m_wide;
+    std::vector<uint32_t> m_distSels;  // Variables selecting an item of a 'dist', solved first
 
     // METHODS
     void unsupported(AstNode* nodep, const std::string& what) {
@@ -271,11 +347,16 @@ class DvsProblemBuilder final {
     uint32_t newVar(uint32_t width, bool isSigned, bool state) {
         const uint32_t id = m_varInfos.size();
         m_varInfos.push_back(width | (isSigned ? DVS_INFO_SIGNED : 0));
-        // Full range of the type: a STATE value outside its bounds would be UNSAT
+        // Full range of the type: a STATE value outside its bounds would be UNSAT. dv-solve
+        // does not bound a variable wider than 64 bits, but takes these.
         int64_t lo = 0;
         int64_t hi = -1;  // All ones: 64-bit unsigned
-        if (isSigned) {
-            hi = static_cast<int64_t>(VL_MASK_Q(width - 1));
+        if (width > VL_QUADSIZE) {
+            hi = std::numeric_limits<int64_t>::max();
+            if (isSigned) lo = std::numeric_limits<int64_t>::min();
+        } else if (isSigned) {
+            // VL_MASK_Q(0) is all ones
+            hi = width == 1 ? 0 : static_cast<int64_t>(VL_MASK_Q(width - 1));
             lo = -hi - 1;
         } else if (width < VL_QUADSIZE) {
             hi = static_cast<int64_t>(VL_MASK_Q(width));
@@ -284,11 +365,11 @@ class DvsProblemBuilder final {
         if (state) dvs_builder_set_var_kind(m_builderp, id, DVS_VAR_STATE);
         return id;
     }
-    // First of the problem variables of an element of elemDTypep: one, or one per 32-bit word
-    // of a value wider than 64 bits, as VlWide stores it
+    // First of the problem variables of an element of elemDTypep: one, or unless m_wide one
+    // per 32-bit word of a value wider than 64 bits, as VlWide stores it
     uint32_t newElemVars(const AstNodeDType* elemDTypep, bool state) {
         const uint32_t width = elemDTypep->width();
-        if (width <= VL_QUADSIZE) return newVar(width, elemDTypep->isSigned(), state);
+        if (width <= VL_QUADSIZE || m_wide) return newVar(width, elemDTypep->isSigned(), state);
         const uint32_t id = m_varInfos.size();
         for (uint32_t lsb = 0; lsb < width; lsb += VL_EDATASIZE) {
             newVar(std::min<uint32_t>(VL_EDATASIZE, width - lsb), false, state);
@@ -643,14 +724,14 @@ class DvsProblemBuilder final {
     }
     // Problem variables of a value of dtypep: the product of its unpacked dimensions, times
     // the words of an element wider than 64 bits (newElemVars)
-    static uint32_t elementCount(const AstNodeDType* dtypep) {
+    uint32_t elementCount(const AstNodeDType* dtypep) const {
         uint32_t count = 1;
         for (dtypep = dtypep->skipRefp();
              const AstUnpackArrayDType* const adtypep = VN_CAST(dtypep, UnpackArrayDType);
              dtypep = adtypep->subDTypep()->skipRefp()) {
             count *= adtypep->elementsConst();
         }
-        return dtypep->width() > VL_QUADSIZE ? count * dtypep->widthWords() : count;
+        return dtypep->width() > VL_QUADSIZE && !m_wide ? count * dtypep->widthWords() : count;
     }
     // Slots of the part of classp
     const std::vector<AstVar*>& slots(const AstClass* classp) {
@@ -772,7 +853,7 @@ class DvsProblemBuilder final {
         AstConst* const indexp = newBoundConstp(selp->bitp());
         if (!indexp) {
             unsupported(selp, "array index that is not a constant or a 'foreach' index"
-                              " in 'dist', 'unique' or 'solve before'");
+                              " in 'unique' or 'solve before'");
             return -1;
         }
         const uint64_t index = indexp->num().toUQuad();
@@ -859,33 +940,60 @@ class DvsProblemBuilder final {
         if (arg.local) return new AstVarRef{flp, arg.varp, access};
         return new AstVarRef{flp, VN_AS(arg.varp->user2p(), NodeModule), arg.varp, access};
     }
-    // STATE variable holding the value of exprp, evaluated before the call
+    // The value of the problem variables from id of an element of elemDTypep (newElemVars):
+    // the variable, or the concatenation of its words
+    Value elemVarsValue(uint32_t id, const AstNodeDType* elemDTypep) {
+        if (elemDTypep->width() <= VL_QUADSIZE || m_wide) return stateVarValue(id);
+        std::vector<Value> words;
+        for (int word = 0; word < elemDTypep->widthWords(); ++word) {
+            words.push_back(varValue(id + word));
+        }
+        return wordsValue(words, elemDTypep->isSigned());
+    }
+    // The value of words, the 32-bit words of a value of isSigned, least significant first
+    Value wordsValue(const std::vector<Value>& words, bool isSigned) {
+        Value result = words.back();
+        for (size_t i = words.size() - 1; i-- > 0;) result = concat(result, words[i]);
+        return isSigned ? asSigned(result) : result;
+    }
+    // STATE variable holding the value of exprp, evaluated before the call (unless m_wide,
+    // one per 32-bit word of a value wider than 64 bits)
     Value stateValue(AstNodeExpr* exprp) {
         const AstNodeVarRef* const refp = VN_CAST(exprp, NodeVarRef);
-        if (refp) {
-            const auto it = m_varIds.find(refp->varp());
-            if (it != m_varIds.end()) return stateVarValue(it->second);
-        }
         const uint32_t width = exprp->width();
         const bool isSigned = exprp->isSigned();
-        newTempp(exprp, "state" + std::to_string(m_varInfos.size()),
-                 exprp->findBitDType(width, width, VSigning::fromBool(isSigned)));
-        const uint32_t id = newVar(width, isSigned, true);
+        AstNodeDType* const dtypep
+            = exprp->findBitDType(width, width, VSigning::fromBool(isSigned));
+        if (refp) {
+            const auto it = m_varIds.find(refp->varp());
+            if (it != m_varIds.end()) return elemVarsValue(it->second, dtypep);
+        }
+        newTempp(exprp, "state" + std::to_string(m_varInfos.size()), dtypep);
+        const uint32_t id = newElemVars(dtypep, true);
         if (refp) m_varIds.emplace(refp->varp(), id);
-        return stateVarValue(id);
+        return elemVarsValue(id, dtypep);
     }
     // STATE variables holding the elements of arrayp, a fixed-size unpacked array evaluated
-    // before the call, in storage order
+    // before the call, in storage order: the value of each element
     std::vector<Value> stateValues(AstNodeExpr* arrayp) {
         AstNodeExpr* const boundp = newBoundp(arrayp);
         newTempp(boundp, "state" + std::to_string(m_varInfos.size()), arrayp->dtypep());
         VL_DO_DANGLING(boundp->deleteTree(), boundp);
-        const AstNodeDType* const elemp = elemDTypep(arrayp);
+        const AstNodeDType* const elemp = innerElemDTypep(arrayp->dtypep());
         std::vector<Value> result;
-        for (uint32_t i = 0; i < elementCount(arrayp->dtypep()); ++i) {
-            result.push_back(stateVarValue(newVar(elemp->width(), elemp->isSigned(), true)));
+        const uint32_t words = elemp->width() > VL_QUADSIZE && !m_wide ? elemp->widthWords() : 1;
+        for (uint32_t i = 0; i < elementCount(arrayp->dtypep()) / words; ++i) {
+            result.push_back(elemVarsValue(newElemVars(elemp, true), elemp));
         }
         return result;
+    }
+    // The element type of the innermost unpacked dimension of dtypep
+    static const AstNodeDType* innerElemDTypep(const AstNodeDType* dtypep) {
+        dtypep = dtypep->skipRefToEnump();
+        while (const AstUnpackArrayDType* const adtypep = VN_CAST(dtypep, UnpackArrayDType)) {
+            dtypep = adtypep->subDTypep()->skipRefToEnump();
+        }
+        return dtypep;
     }
     // A STATE bit is a condition as is, so dv-solve knows it before solving, as it must know
     // a guard of a read through a null handle ('h != null')
@@ -938,15 +1046,36 @@ class DvsProblemBuilder final {
     }
 
     // Expressions
+    // A constant of num's bits, zero-extended to width
     Value constant(const V3Number& num, uint32_t width, bool isSigned) {
-        return {dvs_builder_expr_const_sized(m_builderp, static_cast<int64_t>(num.toUQuad()),
-                                             isSigned, width),
-                width, isSigned, false};
+        if (width <= VL_QUADSIZE) return constant(num.toUQuad(), width, isSigned);
+        std::vector<uint64_t> limbs((width + VL_QUADSIZE - 1) / VL_QUADSIZE);  // LSB first
+        for (int word = 0; word < VL_WORDS_I(std::min<int>(num.width(), width)); ++word) {
+            limbs[word / 2] |= static_cast<uint64_t>(num.edataWord(word))
+                               << (VL_EDATASIZE * (word % 2));
+        }
+        return {
+            dvs_builder_expr_const_wide(m_builderp, limbs.size(), limbs.data(), width, isSigned),
+            width, isSigned, false};
     }
+    // A constant of value, zero-extended to width
     Value constant(uint64_t value, uint32_t width, bool isSigned) {
+        if (width > VL_QUADSIZE) {
+            std::vector<uint64_t> limbs((width + VL_QUADSIZE - 1) / VL_QUADSIZE);  // LSB first
+            limbs[0] = value;
+            return {dvs_builder_expr_const_wide(m_builderp, limbs.size(), limbs.data(), width,
+                                                isSigned),
+                    width, isSigned, false};
+        }
         return {
             dvs_builder_expr_const_sized(m_builderp, static_cast<int64_t>(value), isSigned, width),
             width, isSigned, false};
+    }
+    // All ones (-1 if isSigned) of width
+    Value allOnes(AstNode* nodep, uint32_t width, bool isSigned) {
+        V3Number num{nodep, static_cast<int>(width)};
+        num.setAllBits1();
+        return constant(num, width, isSigned);
     }
     Value falseValue() {
         return {dvs_builder_expr_const_sized(m_builderp, 0, 0, 1), 1, false, true};
@@ -1080,8 +1209,8 @@ class DvsProblemBuilder final {
                 // else 0 (also of a base of 0, which is X, as the simulator gives)
                 Value result = constant(0, width, baseSigned);
                 if (baseSigned) {
-                    const Value minusOne = constant(VL_MASK_Q(width), width, true);
-                    const Value odd = constant(num.bitIs1(0) ? VL_MASK_Q(width) : 1, width, true);
+                    const Value minusOne = allOnes(nodep, width, true);
+                    const Value odd = num.bitIs1(0) ? minusOne : constant(1, width, true);
                     result = {dvs_builder_expr_ite(m_builderp,
                                                    binary(DVS_BIN_EQ, base, minusOne, true).expr,
                                                    odd.expr, result.expr),
@@ -1154,6 +1283,22 @@ class DvsProblemBuilder final {
         }
         return result;
     }
+    // values() of nodep, with the words of each element wider than 64 bits (unless m_wide)
+    // as one value
+    std::vector<Value> elementValues(AstNodeExpr* nodep) {
+        std::vector<Value> result = values(nodep);
+        const AstNodeDType* const elemp = innerElemDTypep(nodep->dtypep());
+        if (elemp->width() <= VL_QUADSIZE || m_wide || dvsUnpackedStructp(elemp)) return result;
+        const uint32_t words = elemp->widthWords();
+        std::vector<Value> joined;
+        for (size_t i = 0; i + words <= result.size(); i += words) {
+            joined.push_back(
+                wordsValue({result.begin() + i, result.begin() + i + words}, elemp->isSigned()));
+        }
+        return joined;
+    }
+    // The value of nodep, a random variable or an element or member of one
+    Value readValue(AstNodeExpr* nodep) { return elementValues(nodep).front(); }
     Value reduction(AstCMethodHard* nodep) {
         dvs_binop_t op;
         switch (nodep->method()) {
@@ -1179,7 +1324,7 @@ class DvsProblemBuilder final {
             return {dvs_builder_expr_reduce(m_builderp, op, id, level, body.expr), body.width,
                     body.isSigned, false};
         }
-        const std::vector<Value> items = values(nodep->fromp());
+        const std::vector<Value> items = elementValues(nodep->fromp());
         VL_RESTORER(m_itemp);
         VL_RESTORER(m_itemIndex);
         VL_RESTORER(m_itemLevel);
@@ -1209,7 +1354,7 @@ class DvsProblemBuilder final {
                     false, true};
         }
         Value result = falseValue();
-        for (const Value& item : fromp->user1() ? values(fromp) : stateValues(fromp)) {
+        for (const Value& item : fromp->user1() ? elementValues(fromp) : stateValues(fromp)) {
             result = binary(DVS_BIN_OR, result, sameSign(DVS_BIN_EQ, item, value, true), true);
         }
         return result;
@@ -1240,14 +1385,18 @@ class DvsProblemBuilder final {
         case VNType::VarRef: {
             AstVar* const varp = VN_AS(nodep, VarRef)->varp();
             const auto it = m_loopLevels.find(varp);
-            if (it == m_loopLevels.end()) return varValue(varRefId(VN_AS(nodep, VarRef)));
+            if (it == m_loopLevels.end()) {
+                // Unless m_wide, the words of one wider than 64 bits
+                if (width > VL_QUADSIZE && !m_wide) return readValue(nodep);
+                return varValue(varRefId(VN_AS(nodep, VarRef)));
+            }
             const auto keyIt = m_loopKeys.find(varp);
             if (keyIt != m_loopKeys.end()) return elemValue(keyIt->second, loopIndex(it->second));
             // The index of a 'foreach' over a dynamic array, an int
             UASSERT_OBJ(nodep->width() == 32, nodep, "Loop variable not an int");
             return loopIndex(it->second);
         }
-        case VNType::ArraySel: return values(nodep).front();
+        case VNType::ArraySel: return readValue(nodep);
         case VNType::MemberRef: {
             // A member of an element of an array of class handles that is not random, at an
             // index; else an import
@@ -1256,7 +1405,7 @@ class DvsProblemBuilder final {
             if (refp && !refp->varp()->rand().isRandomizable()) {
                 return elemValue(fieldArrayId(nodep), expr(atp->pinsp()));
             }
-            return values(nodep).front();
+            return readValue(nodep);
         }
         case VNType::AssocSel: {
             AstAssocSel* const selp = VN_AS(nodep, AssocSel);
@@ -1282,7 +1431,7 @@ class DvsProblemBuilder final {
         case VNType::StructSel: {
             // A member of the elements of a dynamic array or queue; else of a random variable
             AstCMethodHard* const atp = VN_CAST(VN_AS(nodep, StructSel)->fromp(), CMethodHard);
-            if (!atp) return values(nodep).front();
+            if (!atp) return readValue(nodep);
             return elemValue(fieldArrayId(VN_AS(nodep, StructSel)), expr(atp->pinsp()));
         }
         case VNType::CMethodHard: {
@@ -1373,7 +1522,7 @@ class DvsProblemBuilder final {
         case VNType::RedOr: return asBool(asUnsigned(expr(VN_AS(nodep, RedOr)->lhsp())));
         case VNType::RedAnd: {
             const Value lhs = asUnsigned(expr(VN_AS(nodep, RedAnd)->lhsp()));
-            return binary(DVS_BIN_EQ, lhs, constant(VL_MASK_Q(lhs.width), lhs.width, false), true);
+            return binary(DVS_BIN_EQ, lhs, allOnes(nodep, lhs.width, false), true);
         }
         case VNType::Sel: {
             AstSel* const selp = VN_AS(nodep, Sel);
@@ -1384,9 +1533,15 @@ class DvsProblemBuilder final {
             }
             const uint32_t lsb = lsbp->toUInt();
             VL_DO_DANGLING(lsbp->deleteTree(), lsbp);
-            // A random variable wider than 64 bits is its 32-bit words, least significant first
-            const uint32_t fromWidth = selp->fromp()->width();
-            const bool wide = fromWidth > VL_QUADSIZE;
+            // A random variable wider than 64 bits is its 32-bit words, least significant first,
+            // unless m_wide
+            AstNodeExpr* const fromp = selp->fromp();
+            const uint32_t fromWidth = fromp->width();
+            const AstStructSel* const memberSelp = VN_CAST(fromp, StructSel);
+            const bool wide
+                = fromWidth > VL_QUADSIZE && !m_wide && fromp->user1()
+                  && (VN_IS(fromp, VarRef) || VN_IS(fromp, ArraySel) || VN_IS(fromp, MemberRef)
+                      || (memberSelp && !VN_IS(memberSelp->fromp(), CMethodHard)));
             const std::vector<Value> words
                 = wide ? values(selp->fromp()) : std::vector<Value>{expr(selp->fromp())};
             const uint32_t wordWidth = wide ? VL_EDATASIZE : fromWidth;
@@ -1484,7 +1639,49 @@ class DvsProblemBuilder final {
         }
         return result.expr;
     }
+    // The target of distp, without the extension to the width of its items
+    static AstNodeExpr* distTargetp(AstDist* distp) {
+        AstNodeExpr* const targetp = distp->exprp();
+        if (VN_IS(targetp, Extend) || VN_IS(targetp, ExtendS)) {
+            return VN_AS(targetp, NodeUniop)->lhsp();
+        }
+        return targetp;
+    }
+    // Whether nodep is a random variable of this object, or an element or a member of one at
+    // constant indices (once the foreach loop variables are bound)
+    bool isRandElement(AstNodeExpr* nodep) {
+        while (true) {
+            if (AstStructSel* const selp = VN_CAST(nodep, StructSel)) {
+                nodep = selp->fromp();
+            } else if (AstArraySel* const selp = VN_CAST(nodep, ArraySel)) {
+                AstConst* const indexp = newBoundConstp(selp->bitp());
+                if (!indexp) return false;
+                VL_DO_DANGLING(indexp->deleteTree(), indexp);
+                nodep = selp->fromp();
+            } else {
+                break;
+            }
+        }
+        const AstVarRef* const refp = VN_CAST(nodep, VarRef);
+        return refp && refp->varp()->rand().isRandomizable();
+    }
+    // Whether dv-solve draws the target of distp by its weights itself: a random variable, or
+    // an element of one at a constant index, or an element of a dynamic array in a 'foreach'
+    // over a dynamic array, under conditions that read no random variable (V3SolverDvsCheck)
+    bool isNativeDist(AstDist* distp) {
+        if (m_randGuard) return false;
+        AstNodeExpr* const targetp = distTargetp(distp);
+        const AstCMethodHard* const atp = VN_CAST(targetp, CMethodHard);
+        if (atp && atp->method() == VCMethod::ARRAY_AT && atp->fromp()->user1()) {
+            return m_levels;
+        }
+        return !m_levels && isRandElement(targetp);
+    }
     void addDist(AstDist* distp, const std::vector<Value>& guards) {
+        if (!isNativeDist(distp)) {
+            addSelectedDist(distp, guards);
+            return;
+        }
         // Under a guard, or with a value or weight read before the call: evaluated by dv-solve
         // on each call
         bool dynamic = !guards.empty();
@@ -1503,8 +1700,7 @@ class DvsProblemBuilder final {
             addDynamicDist(distp, guards);
             return;
         }
-        AstNodeExpr* targetp = distp->exprp();
-        if (AstNodeUniop* const extp = VN_CAST(targetp, NodeUniop)) targetp = extp->lhsp();
+        AstNodeExpr* const targetp = distTargetp(distp);
         // An element of a dynamic array, in a 'foreach' over it; else a variable
         AstCMethodHard* const atp = VN_CAST(targetp, CMethodHard);
         uint32_t id = 0;
@@ -1518,8 +1714,10 @@ class DvsProblemBuilder final {
         const Value var = atp ? elemValue(id, index) : varValue(id);
         const bool isSigned = var.isSigned;
         const uint32_t width = var.width;
-        const int64_t varLo = isSigned ? -static_cast<int64_t>(VL_MASK_Q(width - 1)) - 1 : 0;
-        const uint64_t varHi = isSigned ? VL_MASK_Q(width - 1) : VL_MASK_Q(width);
+        // VL_MASK_Q(0) is all ones
+        const uint64_t varHi
+            = isSigned ? (width == 1 ? 0 : VL_MASK_Q(width - 1)) : VL_MASK_Q(width);
+        const int64_t varLo = isSigned ? -static_cast<int64_t>(varHi) - 1 : 0;
         const auto inVar = [&](AstNodeExpr* nodep) {  // Value, as the variable reads it
             AstConst* const constp = newBoundConstp(nodep);
             const int64_t value = isSigned ? constp->num().toSQuad()
@@ -1574,8 +1772,7 @@ class DvsProblemBuilder final {
     // The dist of distp when guarded, or reading values before the call: a record dv-solve
     // applies on a call when its guard holds, the first added if several do
     void addDynamicDist(AstDist* distp, const std::vector<Value>& guards) {
-        AstNodeExpr* targetp = distp->exprp();
-        if (AstNodeUniop* const extp = VN_CAST(targetp, NodeUniop)) targetp = extp->lhsp();
+        AstNodeExpr* const targetp = distTargetp(distp);
         AstCMethodHard* const atp = VN_CAST(targetp, CMethodHard);
         const uint32_t id = atp ? arrayId(atp->fromp()) : randRefIds(targetp).front();
         // The variable at the width of the items
@@ -1618,6 +1815,169 @@ class DvsProblemBuilder final {
         } else {
             dvs_builder_add_dist_ex(m_builderp, id, guard, entries.size(), entries.data());
         }
+    }
+    // The 'dist' that exprp, a chain of implications ('a -> b -> x dist {...}'), ends in;
+    // else nullptr
+    static AstDist* impliedDistp(AstNodeExpr* exprp) {
+        if (!VN_IS(exprp, LogIf)) return nullptr;
+        while (AstLogIf* const ifp = VN_CAST(exprp, LogIf)) exprp = ifp->rhsp();
+        return VN_CAST(exprp, Dist);
+    }
+    // Whether target is in the values of itemp, an item of a 'dist'
+    Value inItem(const Value& target, AstDistItem* itemp) {
+        AstInsideRange* const rangep = VN_CAST(itemp->rangep(), InsideRange);
+        if (!rangep) return compare(DVS_BIN_EQ, target, expr(itemp->rangep()));
+        return binary(DVS_BIN_AND, compare(DVS_BIN_GTE, target, expr(rangep->lhsp())),
+                      compare(DVS_BIN_LTE, target, expr(rangep->rhsp())), true);
+    }
+    // A value as a 64-bit one, extended by its signedness
+    Value extend64(const Value& value) {
+        if (value.width >= VL_QUADSIZE) return value;
+        return {dvs_builder_expr_extend(m_builderp, value.expr, value.width, VL_QUADSIZE,
+                                        value.isSigned),
+                VL_QUADSIZE, value.isSigned, false};
+    }
+    // The dist of distp on an expression, or under a condition that depends on a random
+    // variable, which dv-solve does not draw (it draws variables, under conditions of STATE
+    // values): a new variable selects an item by the weights of the items (a ':=' range's
+    // weight times its size), the target is in the values of the item selected, and the
+    // variable is solved before all others, among the items that leave the constraints
+    // satisfiable (IEEE 1800-2023 18.5.3). In a 'foreach' over a dynamic array, only an
+    // item with a positive weight, its values a hard constraint (V3SolverDvsCheck).
+    void addSelectedDist(AstDist* distp, const std::vector<Value>& guards) {
+        FileLine* const flp = distp->fileline();
+        const Value target = expr(distp->exprp());
+        // Weights and bounds that are constants: the items with a positive weight
+        bool fixed = true;
+        struct Item final {
+            AstDistItem* itemp;
+            uint64_t weight;  // Its weight, a ':=' range's times its size
+        };
+        std::vector<Item> items;
+        for (AstDistItem* itemp = distp->itemsp(); itemp;
+             itemp = VN_AS(itemp->nextp(), DistItem)) {
+            AstInsideRange* const rangep = VN_CAST(itemp->rangep(), InsideRange);
+            // Read before the call: the selecting variable is solved before any other, so
+            // before a random variable a value or weight would read (V3SolverDvsCheck refuses
+            // most, but not an element of a random array at an index that is not a constant)
+            for (AstNodeExpr* const operandp :
+                 {itemp->weightp(), rangep ? rangep->lhsp() : itemp->rangep(),
+                  rangep ? rangep->rhsp() : nullptr}) {
+                if (operandp && operandp->user1()) {
+                    unsupported(operandp, "'dist' of an expression, or under a condition that"
+                                          " depends on a random variable, with a value or weight"
+                                          " that depends on a random variable");
+                    return;
+                }
+            }
+            AstConst* const weightp = newBoundConstp(itemp->weightp());
+            AstConst* const lop = newBoundConstp(rangep ? rangep->lhsp() : itemp->rangep());
+            AstConst* const hip = rangep ? newBoundConstp(rangep->rhsp()) : nullptr;
+            if (!weightp || !lop || (rangep && !hip)) {
+                fixed = false;
+            } else if (!weightp->num().isNegative() && !weightp->num().isEqZero()) {
+                uint64_t weight = weightp->num().toUQuad();
+                uint64_t size = 1;
+                if (rangep) {
+                    const bool isSigned = rangep->lhsp()->isSigned() && rangep->rhsp()->isSigned();
+                    const bool empty = isSigned ? hip->num().toSQuad() < lop->num().toSQuad()
+                                                : hip->num().toUQuad() < lop->num().toUQuad();
+                    // The full 64-bit range wraps to 0
+                    size = empty ? 0 : hip->num().toUQuad() - lop->num().toUQuad() + 1;
+                    if (!empty && !size) size = ~0ULL;
+                }
+                if (rangep && !itemp->isWhole()) {
+                    weight = size && weight > ~0ULL / size ? ~0ULL : weight * size;
+                }
+                if (size) items.push_back({itemp, weight});
+            }
+            for (AstConst* const constp : {weightp, lop, hip}) {
+                if (constp) VL_DO_DANGLING(constp->deleteTree(), constp);
+            }
+        }
+        // All weights 0: no constraint, as for a variable. One item: its values.
+        if (fixed && items.empty()) return;
+        if (fixed && items.size() == 1) {
+            addHard(guarded(guards, inItem(target, items.front().itemp)), flp);
+            return;
+        }
+        if (m_levels) {
+            unsupported(distp, "'dist' of an expression, or under a condition that depends on a"
+                               " random variable, with more than one item of a positive constant"
+                               " weight in a 'foreach' over a dynamic array");
+            return;
+        }
+        const uint32_t selId = m_varInfos.size();
+        const Value sel = newAuxVar(distp, VL_IDATASIZE, false);
+        m_distSels.push_back(selId);
+        Value member = falseValue();
+        uint32_t nItems = 0;
+        if (fixed) {
+            // dv-solve takes 32-bit weights: larger ones are scaled down
+            uint64_t most = 0;
+            for (const Item& item : items) most = std::max(most, item.weight);
+            const uint64_t divisor = most / 0xFFFFFFFFULL + 1;
+            std::vector<dvs_dist_entry_t> entries;
+            for (const Item& item : items) {
+                dvs_dist_entry_t entry{};
+                entry.lo = entry.hi = nItems;
+                entry.weight = static_cast<uint32_t>(std::max<uint64_t>(1, item.weight / divisor));
+                entry.is_per_value = 1;
+                entries.push_back(entry);
+                const Value selected
+                    = binary(DVS_BIN_EQ, sel, constant(nItems++, VL_IDATASIZE, false), true);
+                member = binary(DVS_BIN_OR, member,
+                                binary(DVS_BIN_AND, selected, inItem(target, item.itemp), true),
+                                true);
+            }
+            addHard(guarded(guards, member), flp);
+            dvs_builder_add_dist(m_builderp, selId, entries.size(), entries.data());
+        } else {
+            // Weights and bounds read before the call: a record dv-solve evaluates on each call
+            Value weighted = falseValue();  // Some weight is positive
+            std::vector<dvs_dist_entry_ex_t> entries;
+            for (AstDistItem* itemp = distp->itemsp(); itemp;
+                 itemp = VN_AS(itemp->nextp(), DistItem)) {
+                AstInsideRange* const rangep = VN_CAST(itemp->rangep(), InsideRange);
+                const Value weight = expr(itemp->weightp());
+                Value positive
+                    = compare(DVS_BIN_GT, weight, constant(0, weight.width, weight.isSigned));
+                Value effective = extend64(weight);
+                if (rangep && !itemp->isWhole()) {
+                    // Each value of a ':=' range has the weight; an empty range has none
+                    const Value lo = extend64(expr(rangep->lhsp()));
+                    const Value hi = extend64(expr(rangep->rhsp()));
+                    positive = binary(DVS_BIN_AND, positive, compare(DVS_BIN_GTE, hi, lo), true);
+                    const Value size
+                        = binary(DVS_BIN_ADD, asUnsigned(binary(DVS_BIN_SUB, hi, lo, false)),
+                                 constant(1, VL_QUADSIZE, false), false);
+                    effective = binary(DVS_BIN_MUL, asUnsigned(effective), size, false);
+                }
+                effective
+                    = {dvs_builder_expr_ite(m_builderp, positive.expr, effective.expr,
+                                            constant(0, effective.width, effective.isSigned).expr),
+                       effective.width, effective.isSigned, false};
+                const Value index = constant(nItems, VL_IDATASIZE, false);
+                dvs_dist_entry_ex_t entry{};
+                entry.lo = entry.hi = index.expr;
+                entry.weight = effective.expr;
+                entry.is_per_value = 1;
+                entries.push_back(entry);
+                ++nItems;
+                const Value selected = binary(DVS_BIN_EQ, sel, index, true);
+                member = binary(DVS_BIN_OR, member,
+                                binary(DVS_BIN_AND, binary(DVS_BIN_AND, selected, positive, true),
+                                       inItem(target, itemp), true),
+                                true);
+                weighted = binary(DVS_BIN_OR, weighted, positive, true);
+            }
+            // All weights 0: no constraint
+            addHard(guarded(guards, binary(DVS_BIN_OR, logNot(weighted), member, true)), flp);
+            dvs_builder_add_dist_ex(m_builderp, selId, DVS_EXPR_NULL, entries.size(),
+                                    entries.data());
+        }
+        // The values the variable may take, which dv-solve does not enforce on every engine
+        addHard(compare(DVS_BIN_LT, sel, constant(nItems, VL_IDATASIZE, false)).expr, flp);
     }
     // The 'disable soft' items of itemsp (not in a 'foreach', V3SolverDvsCheck), in order,
     // under guards
@@ -1673,6 +2033,16 @@ class DvsProblemBuilder final {
                     ++m_nDisables;  // Applied to the soft constraints before it
                 } else if (AstDist* const distp = VN_CAST(cexprp->exprp(), Dist)) {
                     addDist(distp, guards);
+                } else if (AstDist* const distp = impliedDistp(cexprp->exprp())) {
+                    // 'c -> x dist {...}', also chained: a 'dist' under the conditions
+                    VL_RESTORER(m_randGuard);
+                    std::vector<Value> inner = guards;
+                    for (AstLogIf* ifp = VN_AS(cexprp->exprp(), LogIf); ifp;
+                         ifp = VN_CAST(ifp->rhsp(), LogIf)) {
+                        inner.push_back(asBool(expr(ifp->lhsp())));
+                        m_randGuard = m_randGuard || ifp->lhsp()->user1();
+                    }
+                    addDist(distp, inner);
                 } else if (cexprp->isSoft() || m_soft) {
                     // Added now, as it may be in the body of a dv-solve foreach
                     Value value = expr(cexprp->exprp());
@@ -1686,6 +2056,8 @@ class DvsProblemBuilder final {
                 const Value cond = asBool(expr(ifp->condp()));
                 std::vector<Value> inner = guards;
                 inner.push_back(cond);
+                VL_RESTORER(m_randGuard);
+                m_randGuard = m_randGuard || ifp->condp()->user1();
                 addItems(ifp->thensp(), inner);
                 inner.back() = logNot(cond);
                 addItems(ifp->elsesp(), inner);
@@ -1700,20 +2072,27 @@ class DvsProblemBuilder final {
                 }
             } else if (AstConstraintUnique* const uniquep = VN_CAST(itemp, ConstraintUnique)) {
                 std::vector<uint32_t> ids;
+                bool arrays = false;  // Of dynamic arrays
+                bool wide = false;  // Of variables wider than 32 bits
                 for (AstNode* refp = uniquep->rangesp(); refp; refp = refp->nextp()) {
                     AstNodeExpr* const exprp = VN_AS(refp, NodeExpr);
                     if (isDynArray(exprp->dtypep())) {
                         ids.push_back(DVS_ARRAY_MEMBER(arrayId(exprp)));
+                        arrays = true;
                         continue;
                     }
-                    for (const uint32_t id : randRefIds(exprp)) ids.push_back(id);
+                    for (const uint32_t id : randRefIds(exprp)) {
+                        ids.push_back(id);
+                        wide = wide || (m_varInfos[id] & DVS_INFO_WIDTH) > VL_IDATASIZE;
+                    }
                 }
-                if (guards.empty()) {
+                if (guards.empty() && (arrays || !wide)) {
                     dvs_builder_add_all_different(m_builderp, ids.size(), ids.data());
                     continue;
                 }
-                // all_different takes no guard: each pair differs, when the guards hold (of
-                // variables, not dynamic arrays, V3SolverDvsCheck)
+                // all_different takes no guard, nor variables wider than 32 bits: each pair
+                // differs, when the guards hold (of variables, not dynamic arrays,
+                // V3SolverDvsCheck)
                 for (size_t i = 0; i < ids.size(); ++i) {
                     for (size_t j = i + 1; j < ids.size(); ++j) {
                         const Value neq
@@ -1838,15 +2217,24 @@ class DvsProblemBuilder final {
                 }
             }
             if (!changed) {
+                // The variables selecting an item of a 'dist' of an expression are first
+                const uint32_t first = m_distSels.empty() ? 0 : 1;
                 for (const std::pair<const uint32_t, uint32_t>& stage : stages) {
-                    UASSERT_OBJ(stage.second <= DVS_MAX_STAGE, nodep, "Too many stages");
-                    if (stage.first & DVS_ARRAY_MEMBER(0)) {
-                        dvs_builder_set_array_order(m_builderp, stage.first & ~DVS_ARRAY_MEMBER(0),
-                                                    stage.second);
-                    } else {
-                        dvs_builder_set_var_order(m_builderp, stage.first, stage.second);
+                    if (stage.second + first > DVS_MAX_STAGE) {
+                        unsupported(nodep, "more than " + std::to_string(DVS_MAX_STAGE)
+                                               + " stages of 'solve before' ordering");
+                        return;
                     }
                 }
+                for (const std::pair<const uint32_t, uint32_t>& stage : stages) {
+                    if (stage.first & DVS_ARRAY_MEMBER(0)) {
+                        dvs_builder_set_array_order(m_builderp, stage.first & ~DVS_ARRAY_MEMBER(0),
+                                                    stage.second + first);
+                    } else {
+                        dvs_builder_set_var_order(m_builderp, stage.first, stage.second + first);
+                    }
+                }
+                for (const uint32_t id : m_distSels) dvs_builder_set_var_order(m_builderp, id, 1);
                 return;
             }
         }
@@ -1888,7 +2276,8 @@ public:
         : m_site{site}
         , m_funcp{funcp}
         , m_ownVars{ownVars}
-        , m_builderp{dvs_builder_create(0, nullptr)} {
+        , m_builderp{dvs_builder_create(0, nullptr)}
+        , m_wide{dvsWideSite(site) && readsWide(site)} {
         UASSERT(m_builderp, "dv-solve builder out of memory");
         dvs_builder_set_explicit(m_builderp);
         m_constraintInfos.push_back(location(site.flp));
@@ -1954,7 +2343,7 @@ public:
             unsupported(sitep, "more than " + std::to_string(DVS_MAX_SOFTS)
                                    + " soft constraints in one randomize() call");
         }
-        if (!m_befores.empty()) addSolveOrder(sitep);
+        if (!m_befores.empty() || !m_distSels.empty()) addSolveOrder(sitep);
         // A variable that the constraints of another class named (a derived class, or
         // the class of the site, randomized before) is owned by a solver, so
         // __VBasicRand skips it: it is solved here too, unconstrained if nothing here names
@@ -2292,11 +2681,30 @@ std::string dvsRandVarUnsupported(const AstVar* varp, bool part) {
     if (!dtypep->isIntegralOrPacked()) {
         return "random variable of type " + dtypep->prettyDTypeNameQ();
     }
-    // An element of a scalar or a fixed-size array may be wider: its words (newElemVars)
-    if (dtypep->width() > VL_QUADSIZE && isDynArray(varp->dtypep())) {
-        return "random variable wider than 64 bits";
-    }
+    // A value may be wider than 64 bits: its words, or one variable or element if the site
+    // solves wide values whole (V3SolverDvsCheck)
     return "";
+}
+
+bool dvsWideSite(const DvsSite& site) {
+    // The part of a class: its layout is fixed, its words
+    if (site.part) return false;
+    for (const DvsSite::Block& block : site.blocks) {
+        if (block.itemsp && block.itemsp->existsAndNext([](const AstNode* nodep) {
+                const AstConstraintExpr* const cexprp = VN_CAST(nodep, ConstraintExpr);
+                const AstConstraintForeach* const foreachp = VN_CAST(nodep, ConstraintForeach);
+                return VN_IS(nodep, Dist) || (cexprp && cexprp->isSoft())
+                       || (foreachp && foreachp->isSoft());
+            })) {
+            return false;
+        }
+    }
+    bool randc = false;
+    if (site.classp) {
+        site.classp->foreachMember(
+            [&](AstClass*, AstVar* varp) { randc = randc || varp->isRandC(); });
+    }
+    return !randc;
 }
 
 const AstStructDType* dvsUnpackedStructp(const AstNodeDType* dtypep) {

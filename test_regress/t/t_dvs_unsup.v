@@ -28,6 +28,8 @@ class Wide;
   constraint c {w != 0;}
   constraint c_unique {unique {w, v};}
   constraint c_dyn {foreach (d[i]) d[i][3:0] == 1;}
+  // 'unique' and dynamic arrays of them only where no soft constraint is
+  constraint c_soft {soft v[3:0] == 1;}
 endclass
 
 class Foreach;
@@ -49,7 +51,7 @@ endclass
 
 class DynDist;
   rand bit [7:0] arr[];
-  constraint c {arr[0] dist {1 := 1, 2 := 1};}
+  constraint c {foreach (arr[i]) (arr[i] + 8'd1) dist {1 := 1, 2 := 1};}
 endclass
 
 class DynWhole;
@@ -126,9 +128,9 @@ class DisableSoft;
 endclass
 
 class DistIf;
-  rand bit [7:0] x;
+  rand bit [7:0] arr[];
   rand bit s;
-  constraint c {if (s) x dist {1 := 1, 2 := 1};}
+  constraint c {foreach (arr[i]) if (s) arr[i] dist {1 := 1, 2 := 1};}
 endclass
 
 class UniqueIf;
@@ -159,7 +161,7 @@ endclass
 class DistExpr;
   rand bit [7:0] x;
   rand bit [7:0] y;
-  constraint c {x + y dist {1 := 1, 2 := 1};}
+  constraint c {(x dist {1 := 1, 2 := 1}) || y == 0;}
 endclass
 
 class Other;
@@ -267,13 +269,15 @@ endclass
 class WideState;
   rand bit [7:0] x;
   bit [99:0] big;
-  constraint c {big == {92'b0, x};}
+  constraint c {big % {92'b0, x} == 1;}
+  constraint c_soft {soft x == 1;}
 endclass
 
 class WideExpr;
   rand bit [7:0] x;
   bit [63:0] q;
-  constraint c {{x, q} != 0;}
+  constraint c {({x, q} >> x) != 0;}
+  constraint c_soft {soft x == 1;}
 endclass
 
 class Unpacked;
@@ -470,7 +474,9 @@ endclass
 
 class WideIndex;
   rand bit [7:0] q[];
-  constraint c {foreach (q[i]) q[i] != 8'(128'(i) + 128'd1);}
+  constraint c {foreach (q[i]) q[i] != 8'(128'(i) / 128'd3);}
+  rand bit [7:0] z;
+  constraint c_soft {soft z == 1;}
 endclass
 
 class IndexReduce;
@@ -515,6 +521,54 @@ class InsidePin;
   rand int x;
   int q[$];
   constraint c {(x ** x) inside {q};}
+endclass
+
+class DistOwn;
+  rand bit [7:0] x;
+  constraint c {x dist {1 := x, 2 := 1};}
+endclass
+
+class DistDynRead;
+  rand bit [7:0] x;
+  rand bit [7:0] q[];
+  constraint c {x dist {1 := q[0], 2 := q.size()};}
+endclass
+
+class DistExprRand;
+  rand bit [7:0] x;
+  rand bit [7:0] w;
+  constraint c {x[3:0] dist {1 := w, 2 := 1};}
+endclass
+
+class DistRandIndex;
+  rand bit [7:0] arr[4];
+  rand bit [1:0] k;
+  rand bit [7:0] w;
+  constraint c {arr[k] dist {1 := w, 2 := 1};}
+endclass
+
+class DistCycle;
+  rand bit [7:0] x;
+  rand bit [7:0] y;
+  constraint c {
+    x dist {1 := y, 2 := 1};
+    y dist {1 := x, 2 := 1};
+  }
+endclass
+
+class WideArrayExpr;
+  rand bit [7:0] q[];
+  constraint c {foreach (q[i]) soft q[i] != 8'(65'd1 << q[i]);}
+endclass
+
+class WideSub;
+  rand bit [3:0] y;
+endclass
+
+class WidePart;
+  rand WideSub s;
+  rand bit [79:0] w;
+  constraint c {w != 80'(s.y);}
 endclass
 
 module t;
@@ -583,6 +637,13 @@ module t;
     InsideOther a61;
     InsideDeep a62;
     InsidePin a63;
+    DistOwn a64;
+    DistDynRead a65;
+    DistExprRand a66;
+    DistRandIndex a67;
+    DistCycle a68;
+    WidePart a69;
+    WideArrayExpr a70;
     bit [7:0] v, w;
     a1 = new;
     void'(a1.randomize());
@@ -712,6 +773,20 @@ module t;
     void'(a62.randomize());
     a63 = new;
     void'(a63.randomize());
+    a64 = new;
+    void'(a64.randomize());
+    a65 = new;
+    void'(a65.randomize());
+    a66 = new;
+    void'(a66.randomize());
+    a67 = new;
+    void'(a67.randomize());
+    a68 = new;
+    void'(a68.randomize());
+    a69 = new;
+    void'(a69.randomize());
+    a70 = new;
+    void'(a70.randomize());
     begin
       Extended e;
       Base b;

@@ -1,25 +1,19 @@
-%Error: t/t_dvs_unsup.v:616:33: Unsupported: dynamic array or queue in randomize() with {...} on a class with rand class handles, or extended with constraints with --solver-dvs
-  616 |     void'(a15.randomize() with {q.size() < 3;});
+%Error: t/t_dvs_unsup.v:677:33: Unsupported: dynamic array or queue in randomize() with {...} on a class with rand class handles, or extended with constraints with --solver-dvs
+  677 |     void'(a15.randomize() with {q.size() < 3;});
       |                                 ^
         ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
-%Error: t/t_dvs_unsup.v:670:33: Unsupported: expression wider than 64 bits on random variables with --solver-dvs
-  670 |     void'(a41.randomize() with {{72'd0, x} == f(y);});
-      |                                 ^
-%Error: t/t_dvs_unsup.v:423:12: Unsupported: expression wider than 64 bits on random variables with --solver-dvs
-  423 |     return {a, 72'd1};
-      |            ^
-%Error: t/t_dvs_unsup.v:676:33: Unsupported: 'solve before' in randomize() with {...} on a class with rand class handles, or extended with constraints with --solver-dvs
-  676 |     void'(a44.randomize() with {solve w before l.v;});
+%Error: t/t_dvs_unsup.v:737:33: Unsupported: 'solve before' in randomize() with {...} on a class with rand class handles, or extended with constraints with --solver-dvs
+  737 |     void'(a44.randomize() with {solve w before l.v;});
       |                                 ^~~~~
-%Error: t/t_dvs_unsup.v:690:37: Unsupported: size of an array of class handles in randomize() with {...} with --solver-dvs
-  690 |     void'(a51.randomize() with {arr.size() == 2;});
+%Error: t/t_dvs_unsup.v:751:37: Unsupported: size of an array of class handles in randomize() with {...} with --solver-dvs
+  751 |     void'(a51.randomize() with {arr.size() == 2;});
       |                                     ^~~~
-%Error: t/t_dvs_unsup.v:335:1: Unsupported: randomize(null) on a handle of a class that a class with constraints extends with --solver-dvs
+%Error: t/t_dvs_unsup.v:339:1: Unsupported: randomize(null) on a handle of a class that a class with constraints extends with --solver-dvs
                              : ... note: In instance 't'
-  335 | class Base;
+  339 | class Base;
       | ^~~~~
-%Error: t/t_dvs_unsup.v:725:38: Unsupported: circular 'solve before' ordering with --solver-dvs
-  725 |     void'(std::randomize(v, w) with {solve v before w; solve w before v;});
+%Error: t/t_dvs_unsup.v:800:38: Unsupported: circular 'solve before' ordering with --solver-dvs
+  800 |     void'(std::randomize(v, w) with {solve v before w; solve w before v;});
       |                                      ^~~~~
 %Error: t/t_dvs_unsup.v:16:20: Unsupported: array select of an array that is not a random variable of this object with --solver-dvs
                              : ... note: In instance 't'
@@ -29,316 +23,320 @@
                              : ... note: In instance 't'
    21 |   constraint c {arr.size() < 4;}
       |                 ^~~
-%Error: t/t_dvs_unsup.v:28:17: Unsupported: random variable wider than 64 bits with --solver-dvs
-                             : ... note: In instance 't'
-   28 |   constraint c {w != 0;}
-      |                 ^
-%Error: t/t_dvs_unsup.v:28:22: Unsupported: operand wider than 64 bits in a constraint with --solver-dvs
-                             : ... note: In instance 't'
-   28 |   constraint c {w != 0;}
-      |                      ^
-%Error: t/t_dvs_unsup.v:29:32: Unsupported: random variable wider than 64 bits with --solver-dvs
+%Error: t/t_dvs_unsup.v:29:32: Unsupported: random variable wider than 64 bits in a randomize() call with soft constraints, 'dist' or randc variables with --solver-dvs
                              : ... note: In instance 't'
    29 |   constraint c_unique {unique {w, v};}
       |                                ^
-%Error: t/t_dvs_unsup.v:29:35: Unsupported: random variable wider than 64 bits with --solver-dvs
+%Error: t/t_dvs_unsup.v:29:35: Unsupported: random variable wider than 64 bits in a randomize() call with soft constraints, 'dist' or randc variables with --solver-dvs
                              : ... note: In instance 't'
    29 |   constraint c_unique {unique {w, v};}
       |                                   ^
-%Error: t/t_dvs_unsup.v:30:30: Unsupported: random variable wider than 64 bits with --solver-dvs
+%Error: t/t_dvs_unsup.v:30:30: Unsupported: dynamic array or queue of values wider than 64 bits in a randomize() call with soft constraints, 'dist' or randc variables with --solver-dvs
                              : ... note: In instance 't'
    30 |   constraint c_dyn {foreach (d[i]) d[i][3:0] == 1;}
       |                              ^
-%Error: t/t_dvs_unsup.v:30:37: Unsupported: expression wider than 64 bits on random variables with --solver-dvs
+%Error: t/t_dvs_unsup.v:30:36: Unsupported: dynamic array or queue of values wider than 64 bits in a randomize() call with soft constraints, 'dist' or randc variables with --solver-dvs
                              : ... note: In instance 't'
    30 |   constraint c_dyn {foreach (d[i]) d[i][3:0] == 1;}
-      |                                     ^
-%Error: t/t_dvs_unsup.v:36:17: Unsupported: 'foreach' over more than one dimension of 'bit[7:0]$[]$[]' with --solver-dvs
+      |                                    ^
+%Error: t/t_dvs_unsup.v:38:17: Unsupported: 'foreach' over more than one dimension of 'bit[7:0]$[]$[]' with --solver-dvs
                              : ... note: In instance 't'
-   36 |   constraint c {foreach (m[i, j]) x != m[i][j];}
+   38 |   constraint c {foreach (m[i, j]) x != m[i][j];}
       |                 ^~~~~~~
-%Error: t/t_dvs_unsup.v:42:28: Unsupported: array index that is not a constant or a 'foreach' index in 'dist', 'unique' or 'solve before' with --solver-dvs
+%Error: t/t_dvs_unsup.v:44:28: Unsupported: array index that is not a constant or a 'foreach' index in 'unique' or 'solve before' with --solver-dvs
                              : ... note: In instance 't'
-   42 |   constraint c {unique {arr[k], arr[0]};}
+   44 |   constraint c {unique {arr[k], arr[0]};}
       |                            ^
-%Error: t/t_dvs_unsup.v:47:34: Unsupported: 'unique' in a 'foreach' over a dynamic array with --solver-dvs
+%Error: t/t_dvs_unsup.v:49:34: Unsupported: 'unique' in a 'foreach' over a dynamic array with --solver-dvs
                              : ... note: In instance 't'
-   47 |   constraint c {foreach (arr[i]) unique {arr[i], arr[0]};}
+   49 |   constraint c {foreach (arr[i]) unique {arr[i], arr[0]};}
       |                                  ^~~~~~
-%Error: t/t_dvs_unsup.v:52:24: Unsupported: 'dist' on an element of a dynamic array outside a 'foreach' over a dynamic array with --solver-dvs
+%Error: t/t_dvs_unsup.v:54:50: Unsupported: 'dist' of an expression, or under a condition that depends on a random variable, with more than one item of a positive constant weight in a 'foreach' over a dynamic array with --solver-dvs
                              : ... note: In instance 't'
-   52 |   constraint c {arr[0] dist {1 := 1, 2 := 1};}
-      |                        ^~~~
-%Error: t/t_dvs_unsup.v:58:17: Unsupported: dynamic array or queue as a whole in a constraint with --solver-dvs
+   54 |   constraint c {foreach (arr[i]) (arr[i] + 8'd1) dist {1 := 1, 2 := 1};}
+      |                                                  ^~~~
+%Error: t/t_dvs_unsup.v:60:17: Unsupported: dynamic array or queue as a whole in a constraint with --solver-dvs
                              : ... note: In instance 't'
-   58 |   constraint c {arr == b;}
+   60 |   constraint c {arr == b;}
       |                 ^~~
-%Error: t/t_dvs_unsup.v:64:46: Unsupported: element of a fixed-size array that is not random at the index of a 'foreach' over a dynamic array with --solver-dvs
+%Error: t/t_dvs_unsup.v:66:46: Unsupported: element of a fixed-size array that is not random at the index of a 'foreach' over a dynamic array with --solver-dvs
                              : ... note: In instance 't'
-   64 |   constraint c {foreach (arr[i]) arr[i] < lim[i];}
+   66 |   constraint c {foreach (arr[i]) arr[i] < lim[i];}
       |                                              ^
-%Error: t/t_dvs_unsup.v:72:44: Unsupported: operator FUNCREF 'f' of the index of a 'foreach' over a dynamic array with --solver-dvs
+%Error: t/t_dvs_unsup.v:74:44: Unsupported: operator FUNCREF 'f' of the index of a 'foreach' over a dynamic array with --solver-dvs
                              : ... note: In instance 't'
-   72 |   constraint c {foreach (arr[i]) arr[i] != f(i);}
+   74 |   constraint c {foreach (arr[i]) arr[i] != f(i);}
       |                                            ^
-%Error: t/t_dvs_unsup.v:78:36: Unsupported: 'dist' on a variable in a 'foreach' over a dynamic array with --solver-dvs
+%Error: t/t_dvs_unsup.v:80:36: Unsupported: 'dist' of an expression, or under a condition that depends on a random variable, with more than one item of a positive constant weight in a 'foreach' over a dynamic array with --solver-dvs
                              : ... note: In instance 't'
-   78 |   constraint c {foreach (arr[i]) x dist {1 := 1, 2 := 1};}
+   80 |   constraint c {foreach (arr[i]) x dist {1 := 1, 2 := 1};}
       |                                    ^~~~
-%Error: t/t_dvs_unsup.v:83:53: Unsupported: array index out of range with --solver-dvs
+%Error: t/t_dvs_unsup.v:85:53: Unsupported: array index out of range with --solver-dvs
                              : ... note: In instance 't'
-   83 |   constraint c {foreach (arr[i]) unique {arr[i], arr[i+1]};}
+   85 |   constraint c {foreach (arr[i]) unique {arr[i], arr[i+1]};}
       |                                                     ^
-%Error: t/t_dvs_unsup.v:89:17: Unsupported: unpacked array as a whole in a constraint with --solver-dvs
+%Error: t/t_dvs_unsup.v:91:17: Unsupported: unpacked array as a whole in a constraint with --solver-dvs
                              : ... note: In instance 't'
-   89 |   constraint c {a == b;}
+   91 |   constraint c {a == b;}
       |                 ^
-%Error: t/t_dvs_unsup.v:89:22: Unsupported: unpacked array as a whole in a constraint with --solver-dvs
+%Error: t/t_dvs_unsup.v:91:22: Unsupported: unpacked array as a whole in a constraint with --solver-dvs
                              : ... note: In instance 't'
-   89 |   constraint c {a == b;}
+   91 |   constraint c {a == b;}
       |                      ^
-%Error: t/t_dvs_unsup.v:95:46: Unsupported: 'dist' in a 'soft foreach' with --solver-dvs
+%Error: t/t_dvs_unsup.v:97:46: Unsupported: 'dist' in a 'soft foreach' with --solver-dvs
                              : ... note: In instance 't'
-   95 |   constraint c {soft foreach (arr[i]) arr[i] dist {1 := 1, 2 := 1};}
+   97 |   constraint c {soft foreach (arr[i]) arr[i] dist {1 := 1, 2 := 1};}
       |                                              ^~~~
-%Error: t/t_dvs_unsup.v:105:17: Unsupported: expression wider than 64 bits on random variables with --solver-dvs
+%Error: t/t_dvs_unsup.v:112:26: Unsupported: randc dynamic array, queue or associative array with --solver-dvs
                               : ... note: In instance 't'
-  105 |   constraint c {{72'd0, x} == f(y);}
-      |                 ^
-%Error: t/t_dvs_unsup.v:103:12: Unsupported: expression wider than 64 bits on random variables with --solver-dvs
-                              : ... note: In instance 't'
-  103 |     return {a, 72'd1};
-      |            ^
-%Error: t/t_dvs_unsup.v:110:26: Unsupported: randc dynamic array, queue or associative array with --solver-dvs
-                              : ... note: In instance 't'
-  110 |   constraint c {foreach (x[i]) x[i] < 10;}
+  112 |   constraint c {foreach (x[i]) x[i] < 10;}
       |                          ^
-%Error: t/t_dvs_unsup.v:110:32: Unsupported: randc dynamic array, queue or associative array with --solver-dvs
+%Error: t/t_dvs_unsup.v:112:32: Unsupported: randc dynamic array, queue or associative array with --solver-dvs
                               : ... note: In instance 't'
-  110 |   constraint c {foreach (x[i]) x[i] < 10;}
+  112 |   constraint c {foreach (x[i]) x[i] < 10;}
       |                                ^
-%Error: t/t_dvs_unsup.v:117:14: Unsupported: rand_mode() or randomize() arguments for a constrained static variable, dynamic array or queue with --solver-dvs
+%Error: t/t_dvs_unsup.v:119:14: Unsupported: rand_mode() or randomize() arguments for a constrained static variable, dynamic array or queue with --solver-dvs
                               : ... note: In instance 't'
-  117 |     foreach (d[i]) d[i] < 10;
+  119 |     foreach (d[i]) d[i] < 10;
       |              ^
-%Error: t/t_dvs_unsup.v:117:20: Unsupported: rand_mode() or randomize() arguments for a constrained static variable, dynamic array or queue with --solver-dvs
+%Error: t/t_dvs_unsup.v:119:20: Unsupported: rand_mode() or randomize() arguments for a constrained static variable, dynamic array or queue with --solver-dvs
                               : ... note: In instance 't'
-  117 |     foreach (d[i]) d[i] < 10;
+  119 |     foreach (d[i]) d[i] < 10;
       |                    ^
-%Error: t/t_dvs_unsup.v:118:5: Unsupported: rand_mode() or randomize() arguments for a constrained static variable, dynamic array or queue with --solver-dvs
+%Error: t/t_dvs_unsup.v:120:5: Unsupported: rand_mode() or randomize() arguments for a constrained static variable, dynamic array or queue with --solver-dvs
                              : ... note: In instance 't'
-  118 |     s < 10;
+  120 |     s < 10;
       |     ^
-%Error: t/t_dvs_unsup.v:125:33: Unsupported: 'disable soft' in a 'foreach' with --solver-dvs
+%Error: t/t_dvs_unsup.v:127:33: Unsupported: 'disable soft' in a 'foreach' with --solver-dvs
                               : ... note: In instance 't'
-  125 |   constraint c2 {foreach (x[i]) disable soft x;}
+  127 |   constraint c2 {foreach (x[i]) disable soft x;}
       |                                 ^~~~~~~
-%Error: t/t_dvs_unsup.v:131:26: Unsupported: 'dist' under a condition that depends on a random variable with --solver-dvs
+%Error: t/t_dvs_unsup.v:133:48: Unsupported: 'dist' of an expression, or under a condition that depends on a random variable, with more than one item of a positive constant weight in a 'foreach' over a dynamic array with --solver-dvs
                               : ... note: In instance 't'
-  131 |   constraint c {if (s) x dist {1 := 1, 2 := 1};}
-      |                          ^~~~
-%Error: t/t_dvs_unsup.v:138:32: Unsupported: 'unique' of a dynamic array or queue in a conditional constraint or a block with constraint_mode() with --solver-dvs
+  133 |   constraint c {foreach (arr[i]) if (s) arr[i] dist {1 := 1, 2 := 1};}
+      |                                                ^~~~
+%Error: t/t_dvs_unsup.v:140:32: Unsupported: 'unique' of a dynamic array or queue in a conditional constraint or a block with constraint_mode() with --solver-dvs
                               : ... note: In instance 't'
-  138 |   constraint c {if (s) unique {x, y};}
+  140 |   constraint c {if (s) unique {x, y};}
       |                                ^
-%Error: t/t_dvs_unsup.v:144:28: Unsupported: 'unique' of variables of different widths with --solver-dvs
+%Error: t/t_dvs_unsup.v:146:28: Unsupported: 'unique' of variables of different widths with --solver-dvs
                               : ... note: In instance 't'
-  144 |   constraint c {unique {x, y};}
+  146 |   constraint c {unique {x, y};}
       |                            ^
-%Error: t/t_dvs_unsup.v:147:1: Unsupported: constraints dv-solve cannot solve (UNSUPPORTED_WIDTH: all-different over variable 0 of 40 bits, over 32) with --solver-dvs
-                             : ... note: In instance 't'
-  147 | class UniqueWide;
-      | ^~~~~
-%Error: t/t_dvs_unsup.v:156:30: Unsupported: 'dist' with a value or weight that depends on a random variable with --solver-dvs
+%Error: t/t_dvs_unsup.v:164:20: Unsupported: operator DIST on random variables with --solver-dvs
                               : ... note: In instance 't'
-  156 |   constraint c {x dist {1 := w, 2 := 1};}
-      |                              ^
-%Error: t/t_dvs_unsup.v:162:19: Unsupported: 'dist' of an expression with --solver-dvs
+  164 |   constraint c {(x dist {1 := 1, 2 := 1}) || y == 0;}
+      |                    ^~~~
+%Error: t/t_dvs_unsup.v:177:24: Unsupported: random variable of an object in an array of class handles in a constraint with --solver-dvs
                               : ... note: In instance 't'
-  162 |   constraint c {x + y dist {1 := 1, 2 := 1};}
-      |                   ^
-%Error: t/t_dvs_unsup.v:175:24: Unsupported: random variable of an object in an array of class handles in a constraint with --solver-dvs
-                              : ... note: In instance 't'
-  175 |   constraint c {arr[0].v < 3;}
+  177 |   constraint c {arr[0].v < 3;}
       |                        ^
-%Error: t/t_dvs_unsup.v:181:20: Unsupported: index of an array of class handles that is not a constant or a 'foreach' index with --solver-dvs
+%Error: t/t_dvs_unsup.v:183:20: Unsupported: index of an array of class handles that is not a constant or a 'foreach' index with --solver-dvs
                               : ... note: In instance 't'
-  181 |   constraint c {arr[k].v < 3;}
+  183 |   constraint c {arr[k].v < 3;}
       |                    ^
-%Error: t/t_dvs_unsup.v:186:45: Unsupported: array index out of range with --solver-dvs
+%Error: t/t_dvs_unsup.v:188:45: Unsupported: array index out of range with --solver-dvs
                               : ... note: In instance 't'
-  186 |   constraint c {foreach (arr[i]) arr[i + 1].v < 3;}
+  188 |   constraint c {foreach (arr[i]) arr[i + 1].v < 3;}
       |                                             ^
-%Error: t/t_dvs_unsup.v:191:17: Unsupported: dynamic array or queue of class handles with --solver-dvs
+%Error: t/t_dvs_unsup.v:193:17: Unsupported: dynamic array or queue of class handles with --solver-dvs
                               : ... note: In instance 't'
-  191 |   constraint c {arr.sum() with (item.v) < 3;}
+  193 |   constraint c {arr.sum() with (item.v) < 3;}
       |                 ^~~
-%Error: t/t_dvs_unsup.v:191:38: Unsupported: random variable of another object in a constraint with --solver-dvs
+%Error: t/t_dvs_unsup.v:193:38: Unsupported: random variable of another object in a constraint with --solver-dvs
                               : ... note: In instance 't'
-  191 |   constraint c {arr.sum() with (item.v) < 3;}
+  193 |   constraint c {arr.sum() with (item.v) < 3;}
       |                                      ^
-%Error: t/t_dvs_unsup.v:197:39: Unsupported: 'dist' in a 'foreach' over an array of class handles with --solver-dvs
+%Error: t/t_dvs_unsup.v:199:39: Unsupported: 'dist' in a 'foreach' over an array of class handles with --solver-dvs
                               : ... note: In instance 't'
-  197 |   constraint c {foreach (arr[i]) d[i] dist {1 := 1, 2 := 1};}
+  199 |   constraint c {foreach (arr[i]) d[i] dist {1 := 1, 2 := 1};}
       |                                       ^~~~
-%Error: t/t_dvs_unsup.v:210:19: Unsupported: dynamic array or queue of another object in a constraint with --solver-dvs
+%Error: t/t_dvs_unsup.v:212:19: Unsupported: dynamic array or queue of another object in a constraint with --solver-dvs
                               : ... note: In instance 't'
-  210 |   constraint c {s.q.size() < 3;}
+  212 |   constraint c {s.q.size() < 3;}
       |                   ^
-%Error: t/t_dvs_unsup.v:219:25: Unsupported: random variable of another object in a constraint with --solver-dvs
+%Error: t/t_dvs_unsup.v:221:25: Unsupported: random variable of another object in a constraint with --solver-dvs
                               : ... note: In instance 't'
-  219 |   constraint c {pick(k).v < 3;}
+  221 |   constraint c {pick(k).v < 3;}
       |                         ^
-%Error: t/t_dvs_unsup.v:232:1: Unsupported: more than 64 rand class handles in a class with --solver-dvs
+%Error: t/t_dvs_unsup.v:234:1: Unsupported: more than 64 rand class handles in a class with --solver-dvs
                              : ... note: In instance 't'
-  232 | class ManyHandles;
+  234 | class ManyHandles;
       | ^~~~~
-%Error: t/t_dvs_unsup.v:238:22: Unsupported: constant with X or Z bits in a constraint with --solver-dvs
+%Error: t/t_dvs_unsup.v:240:22: Unsupported: constant with X or Z bits in a constraint with --solver-dvs
                               : ... note: In instance 't'
-  238 |   constraint c {x != 8'b1x;}
+  240 |   constraint c {x != 8'b1x;}
       |                      ^~~~~
-%Error: t/t_dvs_unsup.v:241:1: Unsupported: circular 'solve before' ordering with --solver-dvs
+%Error: t/t_dvs_unsup.v:243:1: Unsupported: circular 'solve before' ordering with --solver-dvs
                              : ... note: In instance 't'
-  241 | class Circular;
+  243 | class Circular;
       | ^~~~~
-%Error: t/t_dvs_unsup.v:252:26: Unsupported: associative array with keys of type 'bit[64:0]' with --solver-dvs
+%Error: t/t_dvs_unsup.v:254:26: Unsupported: associative array with keys of type 'bit[64:0]' with --solver-dvs
                               : ... note: In instance 't'
-  252 |   constraint c {foreach (a[k]) a[k] < 8'd10;}
+  254 |   constraint c {foreach (a[k]) a[k] < 8'd10;}
       |                          ^
-%Error: t/t_dvs_unsup.v:252:32: Unsupported: associative array with keys of type 'bit[64:0]' with --solver-dvs
+%Error: t/t_dvs_unsup.v:254:32: Unsupported: associative array with keys of type 'bit[64:0]' with --solver-dvs
                               : ... note: In instance 't'
-  252 |   constraint c {foreach (a[k]) a[k] < 8'd10;}
+  254 |   constraint c {foreach (a[k]) a[k] < 8'd10;}
       |                                ^
-%Error: t/t_dvs_unsup.v:258:18: Unsupported: bit select at a non-constant position of a random value with --solver-dvs
+%Error: t/t_dvs_unsup.v:260:18: Unsupported: bit select at a non-constant position of a random value with --solver-dvs
                               : ... note: In instance 't'
-  258 |   constraint c {x[i] == 1'b1;}
+  260 |   constraint c {x[i] == 1'b1;}
       |                  ^
-%Error: t/t_dvs_unsup.v:264:18: Unsupported: bit select at a non-constant position of a random value with --solver-dvs
+%Error: t/t_dvs_unsup.v:266:18: Unsupported: bit select at a non-constant position of a random value with --solver-dvs
                               : ... note: In instance 't'
-  264 |   constraint c {x[k] == 1'b1;}
+  266 |   constraint c {x[k] == 1'b1;}
       |                  ^
-%Error: t/t_dvs_unsup.v:270:17: Unsupported: operand wider than 64 bits in a constraint with --solver-dvs
-                              : ... note: In instance 't'
-  270 |   constraint c {big == {92'b0, x};}
-      |                 ^~~
-%Error: t/t_dvs_unsup.v:270:24: Unsupported: expression wider than 64 bits on random variables with --solver-dvs
-                              : ... note: In instance 't'
-  270 |   constraint c {big == {92'b0, x};}
-      |                        ^
-%Error: t/t_dvs_unsup.v:276:17: Unsupported: expression wider than 64 bits on random variables with --solver-dvs
-                              : ... note: In instance 't'
-  276 |   constraint c {{x, q} != 0;}
-      |                 ^
-%Error: t/t_dvs_unsup.v:276:27: Unsupported: operand wider than 64 bits in a constraint with --solver-dvs
-                              : ... note: In instance 't'
-  276 |   constraint c {{x, q} != 0;}
-      |                           ^
-%Error: t/t_dvs_unsup.v:285:17: Unsupported: random member of type 'bit[3:0]$[]' of a struct with --solver-dvs
-                              : ... note: In instance 't'
-  285 |   constraint c {p.hi != 0;}
-      |                 ^
-%Error: t/t_dvs_unsup.v:296:47: Unsupported: member of a struct other than a rand member of an element of a random dynamic array or queue, or an integral one of a dynamic array or queue that is not random with --solver-dvs
-                              : ... note: In instance 't'
-  296 |   constraint c {foreach (q[i]) q[i].x != q[i].fixed;}
-      |                                               ^~~~~
-%Error: t/t_dvs_unsup.v:297:19: Unsupported: random member of type 'bit[79:0]' of a struct with --solver-dvs
-                              : ... note: In instance 't'
-  297 |   constraint c_w {w.size() < 2;}
-      |                   ^
-%Error: t/t_dvs_unsup.v:305:28: Unsupported: associative array with keys of type 'string' with --solver-dvs
-                              : ... note: In instance 't'
-  305 |   constraint c_s {foreach (s[i]) s[i] < 10;}
-      |                            ^
-%Error: t/t_dvs_unsup.v:305:34: Unsupported: associative array with keys of type 'string' with --solver-dvs
-                              : ... note: In instance 't'
-  305 |   constraint c_s {foreach (s[i]) s[i] < 10;}
-      |                                  ^
-%Error: t/t_dvs_unsup.v:307:6: Unsupported: associative array key that depends on a random variable with --solver-dvs
+%Error: t/t_dvs_unsup.v:269:1: Unsupported: constraints dv-solve cannot solve (UNSUPPORTED_WIDTH: constraint 0 has a 100-bit expression that cannot be narrowed to 64 bits, in a problem with soft constraints, a distribution or randc) with --solver-dvs
                              : ... note: In instance 't'
-  307 |     v[k] == 1;
-      |      ^
-%Error: t/t_dvs_unsup.v:308:6: Unsupported: associative array that is not a random variable of this object with --solver-dvs
-                             : ... note: In instance 't'
-  308 |     w[k] == 1;
-      |      ^
-%Error: t/t_dvs_unsup.v:318:49: Unsupported: member of an object other than an integral one of an element of a dynamic array or queue of class handles with --solver-dvs
-                              : ... note: In instance 't'
-  318 |   constraint c_wide {foreach (hq[i]) x != hq[i].wide[7:0];}
-      |                                                 ^~~~
-%Error: t/t_dvs_unsup.v:319:22: Unsupported: 'foreach' over a dynamic array or queue of class handles that is not random, other than a variable of this object whose elements' members it reads with --solver-dvs
-                              : ... note: In instance 't'
-  319 |   constraint c_null {foreach (hq[i]) hq[i] != null -> x > 0;}
-      |                      ^~~~~~~
-%Error: t/t_dvs_unsup.v:319:40: Unsupported: class handle in a dynamic array or queue that is not random, other than read through a member with --solver-dvs
-                              : ... note: In instance 't'
-  319 |   constraint c_null {foreach (hq[i]) hq[i] != null -> x > 0;}
-      |                                        ^
-%Error: t/t_dvs_unsup.v:320:22: Unsupported: 'foreach' over a dynamic array or queue of class handles that is not random, other than a variable of this object whose elements' members it reads with --solver-dvs
-                              : ... note: In instance 't'
-  320 |   constraint c_none {foreach (hq[i]) x != 3;}
-      |                      ^~~~~~~
-%Error: t/t_dvs_unsup.v:326:30: Unsupported: 'unique' of an expression with --solver-dvs
-                              : ... note: In instance 't'
-  326 |   constraint c {unique {x, y + 8'd1};}
-      |                              ^
-%Error: t/t_dvs_unsup.v:332:19: Unsupported: operator LTD on random variables with --solver-dvs
-                              : ... note: In instance 't'
-  332 |   constraint c {x < r;}
-      |                   ^
-%Error: t/t_dvs_unsup.v:343:1: Unsupported: more than 64 soft constraints in one randomize() call with --solver-dvs
-                             : ... note: In instance 't'
-  343 | class ManySoft;
+  269 | class WideState;
       | ^~~~~
-%Error: t/t_dvs_unsup.v:416:21: Unsupported: operator 'find' on random variables with --solver-dvs
-                              : ... note: In instance 't'
-  416 |   constraint c {arr.find(item) with (item == 8'd1).size() > 0;}
-      |                     ^~~~
-%Error: t/t_dvs_unsup.v:430:22: Unsupported: random variable of type 'bit[7:0]$[]' with --solver-dvs
-                              : ... note: In instance 't'
-  430 |   constraint c {x == m[1][0];}
-      |                      ^
-%Error: t/t_dvs_unsup.v:436:20: Unsupported: index of an array of class handles that is not a constant or a 'foreach' index with --solver-dvs
-                              : ... note: In instance 't'
-  436 |   constraint c {hs[k].v == 1;}
-      |                    ^
-%Error: t/t_dvs_unsup.v:455:5: Unsupported: more than 8 nested loops over dynamic arrays with --solver-dvs
+%Error: t/t_dvs_unsup.v:276:1: Unsupported: constraints dv-solve cannot solve (UNSUPPORTED_WIDTH: constraint 0 has a 72-bit expression that cannot be narrowed to 64 bits, in a problem with soft constraints, a distribution or randc) with --solver-dvs
                              : ... note: In instance 't'
-  455 |     foreach (q[i9]) q[i9] != 1;
+  276 | class WideExpr;
+      | ^~~~~
+%Error: t/t_dvs_unsup.v:289:17: Unsupported: random member of type 'bit[3:0]$[]' of a struct with --solver-dvs
+                              : ... note: In instance 't'
+  289 |   constraint c {p.hi != 0;}
+      |                 ^
+%Error: t/t_dvs_unsup.v:300:47: Unsupported: member of a struct other than a rand member of an element of a random dynamic array or queue, or an integral one of a dynamic array or queue that is not random with --solver-dvs
+                              : ... note: In instance 't'
+  300 |   constraint c {foreach (q[i]) q[i].x != q[i].fixed;}
+      |                                               ^~~~~
+%Error: t/t_dvs_unsup.v:301:19: Unsupported: random member of type 'bit[79:0]' of a struct with --solver-dvs
+                              : ... note: In instance 't'
+  301 |   constraint c_w {w.size() < 2;}
+      |                   ^
+%Error: t/t_dvs_unsup.v:309:28: Unsupported: associative array with keys of type 'string' with --solver-dvs
+                              : ... note: In instance 't'
+  309 |   constraint c_s {foreach (s[i]) s[i] < 10;}
+      |                            ^
+%Error: t/t_dvs_unsup.v:309:34: Unsupported: associative array with keys of type 'string' with --solver-dvs
+                              : ... note: In instance 't'
+  309 |   constraint c_s {foreach (s[i]) s[i] < 10;}
+      |                                  ^
+%Error: t/t_dvs_unsup.v:311:6: Unsupported: associative array key that depends on a random variable with --solver-dvs
+                             : ... note: In instance 't'
+  311 |     v[k] == 1;
+      |      ^
+%Error: t/t_dvs_unsup.v:312:6: Unsupported: associative array that is not a random variable of this object with --solver-dvs
+                             : ... note: In instance 't'
+  312 |     w[k] == 1;
+      |      ^
+%Error: t/t_dvs_unsup.v:322:49: Unsupported: member of an object other than an integral one of an element of a dynamic array or queue of class handles with --solver-dvs
+                              : ... note: In instance 't'
+  322 |   constraint c_wide {foreach (hq[i]) x != hq[i].wide[7:0];}
+      |                                                 ^~~~
+%Error: t/t_dvs_unsup.v:323:22: Unsupported: 'foreach' over a dynamic array or queue of class handles that is not random, other than a variable of this object whose elements' members it reads with --solver-dvs
+                              : ... note: In instance 't'
+  323 |   constraint c_null {foreach (hq[i]) hq[i] != null -> x > 0;}
+      |                      ^~~~~~~
+%Error: t/t_dvs_unsup.v:323:40: Unsupported: class handle in a dynamic array or queue that is not random, other than read through a member with --solver-dvs
+                              : ... note: In instance 't'
+  323 |   constraint c_null {foreach (hq[i]) hq[i] != null -> x > 0;}
+      |                                        ^
+%Error: t/t_dvs_unsup.v:324:22: Unsupported: 'foreach' over a dynamic array or queue of class handles that is not random, other than a variable of this object whose elements' members it reads with --solver-dvs
+                              : ... note: In instance 't'
+  324 |   constraint c_none {foreach (hq[i]) x != 3;}
+      |                      ^~~~~~~
+%Error: t/t_dvs_unsup.v:330:30: Unsupported: 'unique' of an expression with --solver-dvs
+                              : ... note: In instance 't'
+  330 |   constraint c {unique {x, y + 8'd1};}
+      |                              ^
+%Error: t/t_dvs_unsup.v:336:19: Unsupported: operator LTD on random variables with --solver-dvs
+                              : ... note: In instance 't'
+  336 |   constraint c {x < r;}
+      |                   ^
+%Error: t/t_dvs_unsup.v:347:1: Unsupported: more than 64 soft constraints in one randomize() call with --solver-dvs
+                             : ... note: In instance 't'
+  347 | class ManySoft;
+      | ^~~~~
+%Error: t/t_dvs_unsup.v:420:21: Unsupported: operator 'find' on random variables with --solver-dvs
+                              : ... note: In instance 't'
+  420 |   constraint c {arr.find(item) with (item == 8'd1).size() > 0;}
+      |                     ^~~~
+%Error: t/t_dvs_unsup.v:434:22: Unsupported: random variable of type 'bit[7:0]$[]' with --solver-dvs
+                              : ... note: In instance 't'
+  434 |   constraint c {x == m[1][0];}
+      |                      ^
+%Error: t/t_dvs_unsup.v:440:20: Unsupported: index of an array of class handles that is not a constant or a 'foreach' index with --solver-dvs
+                              : ... note: In instance 't'
+  440 |   constraint c {hs[k].v == 1;}
+      |                    ^
+%Error: t/t_dvs_unsup.v:459:5: Unsupported: more than 8 nested loops over dynamic arrays with --solver-dvs
+                             : ... note: In instance 't'
+  459 |     foreach (q[i9]) q[i9] != 1;
       |     ^~~~~~~
-%Error: t/t_dvs_unsup.v:462:17: Unsupported: dynamic array or queue of another object in a constraint with --solver-dvs
+%Error: t/t_dvs_unsup.v:466:17: Unsupported: dynamic array or queue of another object in a constraint with --solver-dvs
                               : ... note: In instance 't'
-  462 |   constraint c {foreach (s.q[i]) x != i;}
+  466 |   constraint c {foreach (s.q[i]) x != i;}
       |                 ^~~~~~~
-%Error: t/t_dvs_unsup.v:468:17: Unsupported: 'foreach' over 'string$[$]' with --solver-dvs
+%Error: t/t_dvs_unsup.v:472:17: Unsupported: 'foreach' over 'string$[$]' with --solver-dvs
                               : ... note: In instance 't'
-  468 |   constraint c {foreach (names[i]) x != i;}
+  472 |   constraint c {foreach (names[i]) x != i;}
       |                 ^~~~~~~
-%Error: t/t_dvs_unsup.v:473:51: Unsupported: operand wider than 64 bits in a constraint with --solver-dvs
+%Error: t/t_dvs_unsup.v:475:1: Unsupported: constraints dv-solve cannot solve (UNSUPPORTED_WIDTH: constraint 0 has a 128-bit expression that cannot be narrowed to 64 bits, in a problem with soft constraints, a distribution or randc) with --solver-dvs
+                             : ... note: In instance 't'
+  475 | class WideIndex;
+      | ^~~~~
+%Error: t/t_dvs_unsup.v:485:39: Unsupported: array reduction of an expression with --solver-dvs
                               : ... note: In instance 't'
-  473 |   constraint c {foreach (q[i]) q[i] != 8'(128'(i) + 128'd1);}
-      |                                                   ^
-%Error: t/t_dvs_unsup.v:479:39: Unsupported: array reduction of an expression with --solver-dvs
-                              : ... note: In instance 't'
-  479 |   constraint c {foreach (q[i]) q[i] < w.sum() with (item + i);}
+  485 |   constraint c {foreach (q[i]) q[i] < w.sum() with (item + i);}
       |                                       ^
-%Error: t/t_dvs_unsup.v:485:19: Unsupported: 'inside' over 'real$[$]' with --solver-dvs
+%Error: t/t_dvs_unsup.v:491:19: Unsupported: 'inside' over 'real$[$]' with --solver-dvs
                               : ... note: In instance 't'
-  485 |   constraint c {x inside {r};}
+  491 |   constraint c {x inside {r};}
       |                   ^~~~~~
-%Error: t/t_dvs_unsup.v:491:49: Unsupported: 'inside' array at the index of a 'foreach' over a dynamic array with --solver-dvs
+%Error: t/t_dvs_unsup.v:497:49: Unsupported: 'inside' array at the index of a 'foreach' over a dynamic array with --solver-dvs
                               : ... note: In instance 't'
-  491 |   constraint c {foreach (q[i]) q[i] inside {lims[i]};}
+  497 |   constraint c {foreach (q[i]) q[i] inside {lims[i]};}
       |                                                 ^
-%Error: t/t_dvs_unsup.v:497:29: Unsupported: 'inside' set member of an expression with --solver-dvs
+%Error: t/t_dvs_unsup.v:503:29: Unsupported: 'inside' set member of an expression with --solver-dvs
                               : ... note: In instance 't'
-  497 |   constraint c {x inside {s.q};}
+  503 |   constraint c {x inside {s.q};}
       |                             ^
-%Error: t/t_dvs_unsup.v:510:27: Unsupported: more than 8 nested loops over dynamic arrays with --solver-dvs
+%Error: t/t_dvs_unsup.v:516:27: Unsupported: more than 8 nested loops over dynamic arrays with --solver-dvs
                               : ... note: In instance 't'
-  510 |     foreach (q[i8]) q[i8] inside {q};
+  516 |     foreach (q[i8]) q[i8] inside {q};
       |                           ^~~~~~
-%Error: t/t_dvs_unsup.v:517:20: Unsupported: '**' with an exponent that is not a constant, other than of a base of 2 with --solver-dvs
+%Error: t/t_dvs_unsup.v:523:20: Unsupported: '**' with an exponent that is not a constant, other than of a base of 2 with --solver-dvs
                               : ... note: In instance 't'
-  517 |   constraint c {(x ** x) inside {q};}
+  523 |   constraint c {(x ** x) inside {q};}
       |                    ^~
+%Error: t/t_dvs_unsup.v:528:30: Unsupported: 'dist' with a value or weight that reads its own variable with --solver-dvs
+                              : ... note: In instance 't'
+  528 |   constraint c {x dist {1 := x, 2 := 1};}
+      |                              ^
+%Error: t/t_dvs_unsup.v:534:31: Unsupported: 'dist' with a value or weight that reads an element or the size of a random dynamic array or queue with --solver-dvs
+                              : ... note: In instance 't'
+  534 |   constraint c {x dist {1 := q[0], 2 := q.size()};}
+      |                               ^
+%Error: t/t_dvs_unsup.v:534:43: Unsupported: 'dist' with a value or weight that reads an element or the size of a random dynamic array or queue with --solver-dvs
+                              : ... note: In instance 't'
+  534 |   constraint c {x dist {1 := q[0], 2 := q.size()};}
+      |                                           ^~~~
+%Error: t/t_dvs_unsup.v:540:35: Unsupported: 'dist' of an expression, or under a condition that depends on a random variable, with a value or weight that depends on a random variable with --solver-dvs
+                              : ... note: In instance 't'
+  540 |   constraint c {x[3:0] dist {1 := w, 2 := 1};}
+      |                                   ^
+%Error: t/t_dvs_unsup.v:547:35: Unsupported: 'dist' of an expression, or under a condition that depends on a random variable, with a value or weight that depends on a random variable with --solver-dvs
+                              : ... note: In instance 't'
+  547 |   constraint c {arr[k] dist {1 := w, 2 := 1};}
+      |                                   ^
+%Error: t/t_dvs_unsup.v:550:1: Unsupported: constraints dv-solve cannot solve (DIST_RAND: distributions read each other's variables in a cycle) with --solver-dvs
+                             : ... note: In instance 't'
+  550 | class DistCycle;
+      | ^~~~~
+%Error: t/t_dvs_unsup.v:559:1: Unsupported: constraints dv-solve cannot solve (UNSUPPORTED_WIDTH: soft constraint 0 has a 65-bit expression that cannot be narrowed to 64 bits, in a problem with soft constraints, a distribution or randc) with --solver-dvs
+                             : ... note: In instance 't'
+  559 | class WideArrayExpr;
+      | ^~~~~
+%Error: t/t_dvs_unsup.v:571:17: Unsupported: random variable wider than 64 bits in a solve across objects with --solver-dvs
+                              : ... note: In instance 't'
+  571 |   constraint c {w != 80'(s.y);}
+      |                 ^
+%Error: t/t_dvs_unsup.v:571:28: Unsupported: expression wider than 64 bits on random variables in a solve across objects with --solver-dvs
+                              : ... note: In instance 't'
+  571 |   constraint c {w != 80'(s.y);}
+      |                            ^
 %Error: Exiting due to

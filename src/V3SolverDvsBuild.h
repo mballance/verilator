@@ -65,6 +65,12 @@ AstConst* dvsNewConstp(AstNodeExpr* nodep) VL_MT_DISABLED;
 // a class (DvsSite::part)
 std::string dvsRandVarUnsupported(const AstVar* varp, bool part) VL_MT_DISABLED;
 
+// Whether the site may solve values wider than 64 bits whole, as one variable each, on
+// dv-solve's bit-blast engine: unless it has soft constraints, 'dist' or randc variables, which
+// that engine does not solve, or is the part of a class. Elsewhere they are their 32-bit
+// words, and a whole read is their concatenation, which dv-solve narrows
+bool dvsWideSite(const DvsSite& site) VL_MT_DISABLED;
+
 // The unpacked struct that dtypep is, or is an unpacked array of; else nullptr
 const AstStructDType* dvsUnpackedStructp(const AstNodeDType* dtypep) VL_MT_DISABLED;
 

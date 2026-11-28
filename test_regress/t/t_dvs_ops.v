@@ -50,6 +50,19 @@ class Signed;
   }
 endclass
 
+class SignedShift;
+  rand int s;
+  rand byte b;
+  constraint c {
+    s inside {[-100 : -2]};
+    // '>>' of a signed value is logical: a negative one shifts to a positive one
+    (s >> 1) > 0;
+    (s >> 28) == 15;
+    b < 0;
+    8'(b >> 7) == 8'd1;
+  }
+endclass
+
 class Bits;
   rand bit [7:0] a;
   rand bit [7:0] b;
@@ -112,6 +125,7 @@ module t;
     Arith ar;
     Signed sg;
     Bits bt;
+    SignedShift ss;
     Logic lg;
     State st;
     bit seen_neg;
@@ -120,6 +134,7 @@ module t;
     ar = new;
     sg = new;
     bt = new;
+    ss = new;
     lg = new;
     st = new;
     for (int i = 0; i < 100; ++i) begin
@@ -138,6 +153,10 @@ module t;
       `check(sg.u == 8'hfe || sg.u == 8'hff);
       if (sg.s < 0) seen_neg = 1;
       if (sg.s > 0) seen_pos = 1;
+
+      `check(ss.randomize() == 1);
+      `check(ss.s >= -100 && ss.s <= -2 && (ss.s >> 1) > 0 && (ss.s >> 28) == 15);
+      `check(ss.b < 0 && 8'(ss.b >> 7) == 8'd1);
 
       `check(bt.randomize() == 1);
       `check(bt.a[3:0] == 4'h5 && bt.a[7:6] == 2'b10 && bt.b[1:0] == 2'b01);

@@ -84,13 +84,14 @@ public:
 /// image, a constant of the generated model, and it is opened on its first solve.
 class VlDvsSite final {
 public:
-    /// Solve the problem 'imagep' of 'size' bytes once, seeded from 'rng'. Variable i of
-    /// the problem is at varps[i]; infos[i] holds its width in bits 30:0, and bit 31 is set
-    /// if it is signed. 'constraints' holds the location of the site, then the location and
-    /// source text of each hard constraint, 'nConstraints' strings in all. Array i of the
-    /// problem is arrays[i], of nArrays. On success write the random variables and return
-    /// true; otherwise write nothing, warn, and return false.
-    /// If randcp is not nullptr, the problem is solved on the object's handle of it, which
+    /// Solve the problem 'imagep' of 'size' bytes once, seeded from 'rng'. The variables of
+    /// the problem are at varps, in order; infos[i] holds the width of variable i in bits
+    /// 30:0, and bit 31 is set if it is signed. A variable wider than 64 bits takes one entry
+    /// of varps per 32-bit word (VlDvsVars), the first its address. 'constraints' holds the
+    /// location of the site, then the location and source text of each hard constraint,
+    /// 'nConstraints' strings in all. Array i of the problem is arrays[i], of nArrays. On success
+    /// write the random variables and return true; otherwise write nothing, warn, and return
+    /// false. If randcp is not nullptr, the problem is solved on the object's handle of it, which
     /// keeps the object's randc cycles; else on one handle of the model.
     static bool solve(VlRNG& rng, const CData* imagep, size_t size, const IData* infos,
                       const std::string* constraints, size_t nConstraints, void* const* varps,
@@ -130,7 +131,8 @@ struct VlDvsVars final {
     static constexpr std::size_t slots = 0;
     static void addrs(T_Var& var, void**& varpr, VlDvsArray*&, VlDvsSlot*&) { *varpr++ = &var; }
 };
-/// A value wider than 64 bits is one variable per 32-bit word, least significant first
+/// A value wider than 64 bits is one entry per 32-bit word, least significant first: one
+/// variable each, or one variable of all the words (its infos width over 64)
 template <std::size_t N_Words>
 struct VlDvsVars<VlWide<N_Words>> final {
     static constexpr std::size_t count = N_Words;
@@ -327,10 +329,12 @@ template <std::size_t N_Image, std::size_t N_Infos, std::size_t N_Constraints, t
 bool vlDvsSolve(VlRNG& rng, VlDvsRandc* randcp, const VlUnpacked<CData, N_Image>& image,
                 const VlUnpacked<IData, N_Infos>& infos,
                 const VlUnpacked<std::string, N_Constraints>& constraints, T_Vars&&... vars) {
-    static_assert(vlDvsCount<T_Vars...>() == N_Infos, "One entry per variable");
+    // An entry per variable, or per 32-bit word of one wider than 64 bits
+    constexpr std::size_t nVars = vlDvsCount<T_Vars...>();
+    static_assert(nVars >= N_Infos, "An entry per variable at least");
     static_assert(vlDvsSlots<T_Vars...>() == 0, "No slots");
     constexpr std::size_t nArrays = vlDvsArrays<T_Vars...>();
-    void* varps[N_Infos + 1];  // + 1: no zero-length arrays
+    void* varps[nVars + 1];  // + 1: no zero-length arrays
     void** varpr = varps;
     VlDvsArray arrays[nArrays + 1];
     VlDvsArray* arrayr = arrays;

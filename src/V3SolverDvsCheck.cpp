@@ -23,7 +23,13 @@
 // Supported: random variables of this object (or its base classes) that are
 // integral scalars (including enums and packed structs) of 1 to 64 bits, or
 // wider ones read through bit selects at constant positions (packed struct
-// members) and in 'solve before', or fixed-size unpacked arrays of them read
+// members) and in 'solve before', and read any way where the site may solve
+// them whole (dvsWideSite: no soft constraints, 'dist' or randc variables, not
+// the part of a class), as also dynamic arrays of such values there; in other
+// sites but the part of a class, read whole as their 32-bit words, and operands
+// and expressions wider than 64 bits, which dv-solve narrows
+// (dvs_problem_validate refuses one it cannot), but not in 'dist' or 'unique';
+// or fixed-size unpacked arrays of them read
 // element by element, at any index, or reduced (sum etc., with or without
 // 'with', and as 'inside' set members); unpacked structs whose rand members
 // are such values or unpacked structs (a real one keeps its value), and
@@ -47,16 +53,22 @@
 // functions returning an expression of their input ports, which V3SolverDvs
 // inlines (other calls are read before the call, as state); 'if'
 // constraints and implications; soft constraints, and 'disable soft' outside
-// 'foreach' and site parts; 'dist', with values and weights read before the call, under
-// conditions that read no random variable; 'unique', of dynamic arrays outside
-// conditions and constraint_mode() blocks; 'solve before'. In the part of a class, also
-// random variables of other objects reached through rand class handles of this
-// object ('s.x', 's.t.x', and elements of their fixed-size arrays), read as
-// operands (not in 'dist', 'unique', 'solve before' or reductions); not their
-// dynamic arrays and queues. A dynamic array or queue of rand class handles of
-// this object is iterated by 'foreach' ('q[i].x', 'q[i] != null'), and its
-// size() read. In a site part, the random variables of the object randomized
-// are imports: not its dynamic arrays and queues, nor in 'solve before'.
+// 'foreach' and site parts; 'dist' (also at the end of an implication), with
+// values and weights read before the call, of any expression and under any
+// condition, but in a 'foreach' over a dynamic array (there, of an expression or
+// under a condition that reads a random variable, with one item of a positive
+// constant weight only); the values and weights of a 'dist' of a random variable
+// (or an element) under conditions that read none may also read random variables,
+// but it and the elements and sizes of dynamic arrays; 'unique', of dynamic
+// arrays outside conditions and constraint_mode() blocks; 'solve before'. In the
+// part of a class, also random variables of other objects reached through rand
+// class handles of this object ('s.x', 's.t.x', and elements of their fixed-size
+// arrays), read as operands, also of 'dist' (not in 'unique', 'solve before' or
+// reductions); not their dynamic arrays and queues. A dynamic array or queue of
+// rand class handles of this object is iterated by 'foreach' ('q[i].x',
+// 'q[i] != null'), and its size() read. In a site part, the random variables of
+// the object randomized are imports: not its dynamic arrays and queues, nor in
+// 'solve before'.
 //
 //*************************************************************************
 
@@ -90,6 +102,7 @@ class DvsCheckVisitor final : public VNVisitorConst {
     // STATE
     const bool m_part;  // Checking the part of a class: imports are supported
     const bool m_inlinePart;  // Checking a site part: this object's variables are imports
+    const bool m_wideSite;  // Values wider than 64 bits may be solved whole (dvsWideSite)
     bool m_supported = true;  // No unsupported construct found
     bool m_conditional = false;  // In a conditional constraint or a constraint_mode() block
     bool m_randCondition = false;  // In a constraint whose condition depends on a random variable
@@ -112,7 +125,32 @@ class DvsCheckVisitor final : public VNVisitorConst {
             return;
         }
         const std::string why = dvsRandVarUnsupported(varp, m_part);
-        if (!why.empty()) unsupported(refp, why);
+        if (!why.empty()) {
+            unsupported(refp, why);
+        } else if (isDynArray(varp->dtypep())
+                   && varp->dtypep()->skipRefp()->subDTypep()->skipRefp()->isIntegralOrPacked()
+                   && elementWidth(refp) > VL_QUADSIZE) {
+            unsupportedWide(refp, "dynamic array or queue of values wider than 64 bits");
+        }
+    }
+    // A value wider than 64 bits that is one variable or array element (a random variable
+    // in 'dist' or 'unique', an element of a dynamic array or queue), which is not
+    // supported in all sites
+    void unsupportedWide(const AstNode* nodep, const std::string& what) {
+        if (m_wideSite) return;
+        unsupported(nodep, what
+                               + (m_part ? " in a solve across objects"
+                                         : " in a randomize() call with soft constraints,"
+                                           " 'dist' or randc variables"));
+    }
+    // A value wider than 64 bits read whole, other than through bit selects of a random
+    // variable: elsewhere than in the part of a class, of a wide site (dvsWideSite) or of
+    // its 32-bit words, which dv-solve narrows (dvs_problem_validate refuses what it cannot);
+    // whether it is reported
+    bool unsupportedWideRead(const AstNode* nodep, const std::string& what) {
+        if (!m_part) return false;
+        unsupported(nodep, what + " in a solve across objects");
+        return true;
     }
     // The value nodep selects an element or a member of an unpacked struct of: the value
     // through those selects (not of the elements of a dynamic array or queue)
@@ -191,7 +229,7 @@ class DvsCheckVisitor final : public VNVisitorConst {
             unsupported(nodep, "dynamic array or queue as a whole in a constraint");
         }
         if (!words && elementWidth(nodep) > VL_QUADSIZE) {
-            unsupported(nodep, "random variable wider than 64 bits");
+            unsupportedWideRead(nodep, "random variable wider than 64 bits");
         }
         if (isImport) {
             checkRandVar(importp, importp->varp());
@@ -377,6 +415,25 @@ class DvsCheckVisitor final : public VNVisitorConst {
         }
         return true;
     }
+    // Whether distp has one item of a positive constant weight, the others of weight 0
+    static bool oneItem(const AstDist* distp) {
+        size_t items = 0;
+        for (const AstDistItem* itemp = distp->itemsp(); itemp;
+             itemp = VN_AS(itemp->nextp(), DistItem)) {
+            AstConst* const weightp = dvsNewConstp(itemp->weightp());
+            if (!weightp) return false;
+            if (!weightp->num().isNegative() && !weightp->num().isEqZero()) ++items;
+            VL_DO_DANGLING(weightp->deleteTree(), weightp);
+        }
+        return items == 1;
+    }
+    // The 'dist' that exprp, a chain of implications ('a -> b -> x dist {...}'), ends in;
+    // else nullptr
+    static AstDist* impliedDistp(AstNodeExpr* exprp) {
+        if (!VN_IS(exprp, LogIf)) return nullptr;
+        while (AstLogIf* const ifp = VN_CAST(exprp, LogIf)) exprp = ifp->rhsp();
+        return VN_CAST(exprp, Dist);
+    }
     void checkDist(AstDist* distp) {
         if (m_slotForeach) {
             unsupported(distp, "'dist' in a 'foreach' over an array of class handles");
@@ -386,28 +443,40 @@ class DvsCheckVisitor final : public VNVisitorConst {
             unsupported(distp, "'dist' in a 'soft foreach'");
             return;
         }
-        if (m_randCondition) {
-            unsupported(distp, "'dist' under a condition that depends on a random variable");
-            return;
-        }
         const AstNode* targetp = distp->exprp();
-        if (const AstNodeUniop* const extp = VN_CAST(targetp, NodeUniop)) targetp = extp->lhsp();
+        if (VN_IS(targetp, Extend) || VN_IS(targetp, ExtendS)) {
+            targetp = VN_AS(targetp, NodeUniop)->lhsp();
+        }
         AstCMethodHard* const atp = VN_CAST(const_cast<AstNode*>(targetp), CMethodHard);
-        if (atp && atp->method() == VCMethod::ARRAY_AT && atp->fromp()->user1()) {
-            // dv-solve draws an element of an array in a foreach over it
-            if (!m_levels) {
-                unsupported(distp, "'dist' on an element of a dynamic array outside a"
-                                   " 'foreach' over a dynamic array");
-                return;
-            }
+        const bool element = atp && atp->method() == VCMethod::ARRAY_AT && atp->fromp()->user1();
+        // dv-solve draws a variable, or an element of an array in a foreach over it, under
+        // conditions that read no random variable. Else a variable selects an item by the
+        // weights (V3SolverDvsBuild addSelectedDist()), but not per element of a dynamic
+        // array: there, the values of a single item only.
+        const AstVar* ownVarp = nullptr;  // The variable dv-solve draws, if it does
+        if (!m_randCondition && element && m_levels) {
             checkElement(atp);
-        } else if (m_levels) {
-            unsupported(distp, "'dist' on a variable in a 'foreach' over a dynamic array");
+            if (const AstVarRef* const refp = VN_CAST(atp->fromp(), VarRef)) {
+                ownVarp = refp->varp();
+            }
+        } else if (!m_randCondition && !element && !m_levels && randRefp(targetp)) {
+            checkRandVarRef(targetp, "'dist'");
+            // dv-solve draws one variable, not words
+            if (!m_part && elementWidth(targetp) > VL_QUADSIZE) {
+                unsupportedWide(targetp, "random variable wider than 64 bits");
+            }
+            ownVarp = randRefp(targetp)->varp();
+        } else if (m_levels && !oneItem(distp)) {
+            unsupported(distp, "'dist' of an expression, or under a condition that depends on a"
+                               " random variable, with more than one item of a positive constant"
+                               " weight in a 'foreach' over a dynamic array");
             return;
         } else {
-            checkRandVarRef(targetp, "'dist'");
+            iterateConst(distp->exprp());
         }
-        // Values and weights are read before the call (dv-solve evaluates them per call)
+        // Values and weights are read before the call (dv-solve evaluates them per call); of
+        // a variable dv-solve draws, they may read the random variables it can solve before
+        // the variable: not the variable, nor the elements or size of a dynamic array
         for (AstDistItem* itemp = distp->itemsp(); itemp;
              itemp = VN_AS(itemp->nextp(), DistItem)) {
             AstInsideRange* const rangep = VN_CAST(itemp->rangep(), InsideRange);
@@ -415,9 +484,30 @@ class DvsCheckVisitor final : public VNVisitorConst {
                  {itemp->weightp(), rangep ? rangep->lhsp() : itemp->rangep(),
                   rangep ? rangep->rhsp() : nullptr}) {
                 if (!operandp) continue;
-                if (operandp->user1()) {
-                    unsupported(operandp,
-                                "'dist' with a value or weight that depends on a random variable");
+                if (!operandp->user1()) {
+                    iterateConst(operandp);
+                } else if (!ownVarp) {
+                    unsupported(operandp, "'dist' of an expression, or under a condition that"
+                                          " depends on a random variable, with a value or weight"
+                                          " that depends on a random variable");
+                } else if (operandp->exists([&](const AstNodeVarRef* refp) {
+                               return refp->varp() == ownVarp;
+                           })) {
+                    unsupported(operandp, "'dist' with a value or weight that reads its own"
+                                          " variable");
+                } else if (operandp->exists([](const AstNode* nodep) {
+                               const AstNodeExpr* fromp = nullptr;
+                               if (const AstCMethodHard* const callp
+                                   = VN_CAST(nodep, CMethodHard)) {
+                                   fromp = callp->fromp();
+                               } else if (const AstAssocSel* const selp
+                                          = VN_CAST(nodep, AssocSel)) {
+                                   fromp = selp->fromp();
+                               }
+                               return fromp && fromp->user1() && isDynArray(fromp->dtypep());
+                           })) {
+                    unsupported(operandp, "'dist' with a value or weight that reads an element"
+                                          " or the size of a random dynamic array or queue");
                 } else {
                     iterateConst(operandp);
                 }
@@ -437,6 +527,18 @@ class DvsCheckVisitor final : public VNVisitorConst {
             }
         } else if (AstDist* const distp = VN_CAST(nodep->exprp(), Dist)) {
             checkDist(distp);
+        } else if (impliedDistp(nodep->exprp())) {
+            // 'c -> x dist {...}', also chained: a 'dist' under the conditions
+            VL_RESTORER(m_conditional);
+            VL_RESTORER(m_randCondition);
+            m_conditional = true;
+            AstNodeExpr* exprp = nodep->exprp();
+            while (AstLogIf* const ifp = VN_CAST(exprp, LogIf)) {
+                iterateConst(ifp->lhsp());
+                m_randCondition = m_randCondition || ifp->lhsp()->user1();
+                exprp = ifp->rhsp();
+            }
+            checkDist(VN_AS(exprp, Dist));
         } else {
             iterateConst(nodep->exprp());
         }
@@ -463,6 +565,10 @@ class DvsCheckVisitor final : public VNVisitorConst {
                 return;
             }
             checkRandVarRef(itemp, "'unique'", true);
+            // Of variables, not words
+            if (!m_part && !isDynArray(itemp->dtypep()) && elementWidth(itemp) > VL_QUADSIZE) {
+                unsupportedWide(itemp, "random variable wider than 64 bits");
+            }
             if (elementWidth(itemp) != elementWidth(nodep->rangesp())) {
                 unsupported(itemp, "'unique' of variables of different widths");
             }
@@ -512,7 +618,7 @@ class DvsCheckVisitor final : public VNVisitorConst {
                 // Its size is solved with its object. Not user1(): V3Randomize marks the
                 // expressions of constraints, not 'foreach' headers.
                 unsupported(nodep, "dynamic array or queue of another object in a constraint");
-            } else if ((elementWidth(fromp) > VL_QUADSIZE
+            } else if (((elementWidth(fromp) > VL_QUADSIZE && !m_wideSite)
                         || !fromp->dtypep()
                                 ->skipRefp()
                                 ->subDTypep()
@@ -596,8 +702,8 @@ class DvsCheckVisitor final : public VNVisitorConst {
                                        + " of the index of a 'foreach' over a dynamic array");
                 return;
             }
-            if (nodep->width() > VL_QUADSIZE) {
-                unsupported(nodep, "operand wider than 64 bits in a constraint");
+            if (nodep->width() > VL_QUADSIZE
+                && unsupportedWideRead(nodep, "operand wider than 64 bits in a constraint")) {
                 return;
             }
             if (!checkOperator(nodep)) return;
@@ -624,7 +730,7 @@ class DvsCheckVisitor final : public VNVisitorConst {
             if (constp && constp->num().isFourState()) {
                 unsupported(nodep, "constant with X or Z bits in a constraint");
             } else if (nodep->width() > VL_QUADSIZE) {
-                unsupported(nodep, "operand wider than 64 bits in a constraint");
+                unsupportedWideRead(nodep, "operand wider than 64 bits in a constraint");
             }
             return;
         }
@@ -659,8 +765,8 @@ class DvsCheckVisitor final : public VNVisitorConst {
             unsupported(nodep, nodep->prettyOperatorName() + " on random variables");
             return;
         }
-        if (nodep->width() > VL_QUADSIZE) {
-            unsupported(nodep, "expression wider than 64 bits on random variables");
+        if (nodep->width() > VL_QUADSIZE
+            && unsupportedWideRead(nodep, "expression wider than 64 bits on random variables")) {
             return;
         }
         if (!checkOperator(nodep)) return;
@@ -705,7 +811,8 @@ public:
     // CONSTRUCTORS
     explicit DvsCheckVisitor(const DvsSite& site)
         : m_part{site.part}
-        , m_inlinePart{site.inlinePart} {
+        , m_inlinePart{site.inlinePart}
+        , m_wideSite{dvsWideSite(site)} {
         for (const DvsSite::Block& block : site.blocks) {
             VL_RESTORER(m_conditional);
             m_conditional = block.modeVarp;

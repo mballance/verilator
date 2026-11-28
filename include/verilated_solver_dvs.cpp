@@ -38,6 +38,31 @@
 #include <dv_solve/dv_solve.h>
 
 //======================================================================
+// Problem variables
+
+namespace {
+
+// Information of a problem variable: its width, an import (passed no argument), signed
+constexpr IData VL_DVS_INFO_IMPORT = 1U << 30;
+constexpr IData VL_DVS_INFO_WIDTH = VL_DVS_INFO_IMPORT - 1;
+
+// Set ref, but its address, from info, the information of its problem variable; return the
+// arguments the variable is passed as: a value wider than 64 bits is passed as one per 32-bit
+// word (VlDvsVars), its first word the variable's
+size_t vlDvsSetRef(dvs_ref_t& ref, IData info) {
+    ref.width = info & VL_DVS_INFO_WIDTH;
+    ref.is_signed = info >> 31;
+    if (ref.width <= VL_QUADSIZE) {
+        ref.layout = DVS_REF_SCALAR;
+        return 1;
+    }
+    ref.layout = DVS_REF_WORDS;
+    return VL_WORDS_I(ref.width);
+}
+
+}  // namespace
+
+//======================================================================
 // VlDvsHandles
 
 // Handles of the problem images solved so far, and the solver log
@@ -63,12 +88,30 @@ private:
     FILE* m_logfp VL_GUARDED_BY(m_logMutex) = nullptr;  // +verilator+solver+file+ log
 
     // METHODS
-    // The value of a problem variable
-    static uint64_t value(const void* varp, uint32_t width) {
-        if (width <= 8) return *static_cast<const CData*>(varp);
-        if (width <= 16) return *static_cast<const SData*>(varp);
-        if (width <= 32) return *static_cast<const IData*>(varp);
-        return *static_cast<const QData*>(varp);
+    // The value of a problem variable, as hex digits
+    static std::string value(const dvs_ref_t& ref) {
+        char buf[VL_QUADSIZE / 4 + 1];
+        if (ref.layout == DVS_REF_WORDS) {
+            std::string result;
+            const EData* const wordsp = static_cast<const EData*>(ref.addr);
+            for (int i = VL_WORDS_I(ref.width); i-- > 0;) {
+                std::snprintf(buf, sizeof(buf), "%08" PRIx32, wordsp[i]);
+                result += buf;
+            }
+            return result;
+        }
+        uint64_t value;
+        if (ref.width <= 8) {
+            value = *static_cast<const CData*>(ref.addr);
+        } else if (ref.width <= 16) {
+            value = *static_cast<const SData*>(ref.addr);
+        } else if (ref.width <= 32) {
+            value = *static_cast<const IData*>(ref.addr);
+        } else {
+            value = *static_cast<const QData*>(ref.addr);
+        }
+        std::snprintf(buf, sizeof(buf), "%" PRIx64, value);
+        return buf;
     }
 
 public:
@@ -110,8 +153,7 @@ public:
         std::fprintf(m_logfp, "; seed %" PRIu64 ", result %d\n", static_cast<uint64_t>(seed),
                      result);
         for (uint32_t i = 0; i < nVars; ++i) {
-            std::fprintf(m_logfp, "; v%u = 0x%" PRIx64 "\n", i,
-                         static_cast<uint64_t>(value(refs[i].addr, refs[i].width)));
+            std::fprintf(m_logfp, "; v%u = 0x%s\n", i, value(refs[i]).c_str());
         }
         std::fflush(m_logfp);
     }
@@ -157,10 +199,8 @@ public:
         }
         std::vector<dvs_ref_t> refs(nVars);
         for (uint32_t i = 0; i < nVars; ++i) {
-            refs[i].addr = varps[i];
-            refs[i].width = infos[i] & ~(1U << 31);
-            refs[i].is_signed = infos[i] >> 31;
-            refs[i].layout = DVS_REF_SCALAR;
+            refs[i].addr = *varps;
+            varps += vlDvsSetRef(refs[i], infos[i]);
         }
         // dv-solve takes a seed of 0 as deterministic, without diversity sampling
         uint64_t seed = rng.rand64();
@@ -272,10 +312,6 @@ bool VlDvsSite::solve(VlRNG& rng, const CData* imagep, size_t size, const IData*
 
 namespace {
 
-// Information of a problem variable: an import, passed no argument
-constexpr IData VL_DVS_INFO_IMPORT = 1U << 30;
-constexpr IData VL_DVS_INFO_WIDTH = VL_DVS_INFO_IMPORT - 1;
-
 // The part of one object
 struct VlDvsPart final {
     VlDvsHandles::Handle* handlep;  // Of its problem
@@ -318,10 +354,11 @@ bool VlDvsParts::add(const void* objp, const CData* imagep, size_t size, const I
     size_t nPassed = 0;
     for (uint32_t i = 0; i < nVars; ++i) {
         dvs_ref_t& ref = part.refs[i];
-        ref.width = infos[i] & VL_DVS_INFO_WIDTH;
-        ref.is_signed = infos[i] >> 31;
-        ref.layout = DVS_REF_SCALAR;
-        if (!(infos[i] & VL_DVS_INFO_IMPORT) && nPassed < nVarps) ref.addr = varps[nPassed++];
+        const size_t nArgs = vlDvsSetRef(ref, infos[i]);
+        if (!(infos[i] & VL_DVS_INFO_IMPORT) && nPassed < nVarps) {
+            ref.addr = varps[nPassed];
+            nPassed += nArgs;
+        }
     }
     size_t nSlotArrays = 0;
     for (uint32_t i = 0; i < dvs_handle_n_arrays(handle.m_handlep); ++i) {
