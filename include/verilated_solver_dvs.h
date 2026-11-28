@@ -40,6 +40,11 @@ struct VlDvsArray final {
     void (*read)(void* queuep, void* datap, std::size_t n);
     // Resize to n elements (at the back, IEEE 1800-2023 18.4) and copy them from a buffer
     void (*write)(void* queuep, const void* datap, std::size_t n);
+    // An array of a nested array (VlDvsNest) whose size follows its outer size: its size if
+    // the outer size is 'rows', once an outer array of the same queuep is solved; or nullptr
+    std::size_t (*derived)(const void* queuep, std::size_t rows) = nullptr;
+    // The outer size of a nested array: written before the other arrays, as it resizes them
+    bool outer = false;
 };
 
 //=============================================================================
@@ -425,6 +430,362 @@ struct VlDvsVars<VlDvsOrdinals<T_Assoc>> final {
     static void write(void*, const void*, std::size_t) {}
     static void addrs(VlDvsOrdinals<T_Assoc>& var, void**&, VlDvsArray*& arrayr, VlDvsSlot*&) {
         *arrayr++ = VlDvsArray{&var.assoc, sizeof(IData), size, read, write};
+    }
+};
+/// A nested array (dynamic arrays, queues and fixed-size unpacked arrays of them): its leaves
+/// in row-major order. Its outer size may be solved before it is resized, so its first 'rows'
+/// rows are read: those past its size as a resize adds them.
+template <typename T_Value>
+struct VlDvsNest final {
+    using Leaf = T_Value;
+    static std::size_t size(const T_Value&) { return 0; }
+    static std::size_t count(const T_Value&) { return 1; }
+    static std::size_t count(const T_Value&, std::size_t) { return 1; }
+    template <typename T_Func>
+    static void each(T_Value& value, T_Func& func) {
+        func(value);
+    }
+    template <typename T_Func>
+    static void indices(const T_Value&, std::size_t, std::size_t, T_Func&) {}
+    static std::size_t rowSize(const T_Value&, std::size_t) { return 0; }
+    static void resize(T_Value&, std::size_t) {}
+};
+/// A dimension of a nested array (VlDvsNest), its elements of traits T_Sub
+template <typename T_Value, typename T_Sub>
+struct VlDvsNestDim;
+template <typename T_Elem, std::size_t N_MaxSize, typename T_Sub>
+struct VlDvsNestDim<VlQueue<T_Elem, N_MaxSize>, T_Sub> {
+    using Value = VlQueue<T_Elem, N_MaxSize>;
+    using Sub = T_Sub;
+    using Leaf = typename Sub::Leaf;
+    static std::size_t size(const Value& value) { return value.size(); }
+    // Row i of the first 'rows': past the size, a new element
+    static const T_Elem& row(const Value& value, std::size_t i) {
+        static const T_Elem s_added{};
+        return i < size(value) ? value.at(static_cast<int32_t>(i)) : s_added;
+    }
+    static std::size_t count(const Value& value) { return count(value, size(value)); }
+    // The leaves of the first 'rows' rows
+    static std::size_t count(const Value& value, std::size_t rows) {
+        std::size_t total = 0;
+        for (std::size_t i = 0; i < rows; ++i) total += Sub::count(row(value, i));
+        return total;
+    }
+    template <typename T_Func>
+    static void each(Value& value, T_Func& func) {
+        for (std::size_t i = 0; i < size(value); ++i) {
+            Sub::each(value.atWrite(static_cast<int32_t>(i)), func);
+        }
+    }
+    // Call func(index) for each leaf of the first 'rows' rows, with its index in dimension
+    // 'dim' (0 this one)
+    template <typename T_Func>
+    static void indices(const Value& value, std::size_t rows, std::size_t dim, T_Func& func) {
+        for (std::size_t i = 0; i < rows; ++i) {
+            const T_Elem& elem = row(value, i);
+            if (dim) {
+                Sub::indices(elem, Sub::size(elem), dim - 1, func);
+                continue;
+            }
+            for (std::size_t n = Sub::count(elem); n; --n) func(static_cast<IData>(i));
+        }
+    }
+    // The size of row i
+    static std::size_t rowSize(const Value& value, std::size_t i) {
+        return Sub::size(row(value, i));
+    }
+    static void resize(Value& value, std::size_t rows) { value.resize(rows); }
+};
+template <typename T_Elem, std::size_t N_Depth, typename T_Sub>
+struct VlDvsNestDim<VlUnpacked<T_Elem, N_Depth>, T_Sub> {
+    using Value = VlUnpacked<T_Elem, N_Depth>;
+    using Sub = T_Sub;
+    using Leaf = typename Sub::Leaf;
+    static std::size_t size(const Value&) { return N_Depth; }
+    static std::size_t count(const Value& value) { return count(value, N_Depth); }
+    static std::size_t count(const Value& value, std::size_t) {
+        std::size_t total = 0;
+        for (std::size_t i = 0; i < N_Depth; ++i) total += Sub::count(value[i]);
+        return total;
+    }
+    template <typename T_Func>
+    static void each(Value& value, T_Func& func) {
+        for (std::size_t i = 0; i < N_Depth; ++i) Sub::each(value[i], func);
+    }
+    template <typename T_Func>
+    static void indices(const Value& value, std::size_t, std::size_t dim, T_Func& func) {
+        for (std::size_t i = 0; i < N_Depth; ++i) {
+            if (dim) {
+                Sub::indices(value[i], Sub::size(value[i]), dim - 1, func);
+                continue;
+            }
+            for (std::size_t n = Sub::count(value[i]); n; --n) func(static_cast<IData>(i));
+        }
+    }
+    static std::size_t rowSize(const Value& value, std::size_t i) {
+        return i < N_Depth ? Sub::size(value[i]) : 0;
+    }
+    static void resize(Value&, std::size_t) {}
+};
+template <typename T_Elem, std::size_t N_MaxSize>
+struct VlDvsNest<VlQueue<T_Elem, N_MaxSize>> final
+    : VlDvsNestDim<VlQueue<T_Elem, N_MaxSize>, VlDvsNest<T_Elem>> {};
+template <typename T_Elem, std::size_t N_Depth>
+struct VlDvsNest<VlUnpacked<T_Elem, N_Depth>> final
+    : VlDvsNestDim<VlUnpacked<T_Elem, N_Depth>, VlDvsNest<T_Elem>> {};
+/// The elements of a dimension of a nested array reached through a member of unpacked structs
+/// ('q[i].m[j]'): the member, through 'get' (Elem& -> member&, a static copy, VlDvsNestVia),
+/// of traits T_Sub
+template <typename T_Elem, typename T_Get, typename T_Sub>
+struct VlDvsNestMember final {
+    static_assert(std::is_empty<T_Get>::value, "VlDvsNestVia accessor has no captures");
+    using Leaf = typename T_Sub::Leaf;
+    static T_Get& get(const T_Get* initp = nullptr) {
+        static T_Get s_get{*initp};  // Initialized by vlDvsNestVia, before any use
+        return s_get;
+    }
+    static std::size_t size(const T_Elem& value) { return T_Sub::size(get()(value)); }
+    static std::size_t count(const T_Elem& value) { return T_Sub::count(get()(value)); }
+    static std::size_t count(const T_Elem& value, std::size_t rows) {
+        return T_Sub::count(get()(value), rows);
+    }
+    template <typename T_Func>
+    static void each(T_Elem& value, T_Func& func) {
+        T_Sub::each(get()(value), func);
+    }
+    template <typename T_Func>
+    static void indices(const T_Elem& value, std::size_t rows, std::size_t dim, T_Func& func) {
+        T_Sub::indices(get()(value), rows, dim, func);
+    }
+    static std::size_t rowSize(const T_Elem& value, std::size_t i) {
+        return T_Sub::rowSize(get()(value), i);
+    }
+    static void resize(T_Elem& value, std::size_t rows) { T_Sub::resize(get()(value), rows); }
+};
+/// No member between a dimension of a nested array and the next (VlDvsNestVia)
+struct VlDvsNoVia final {};
+template <typename T_Value>
+struct VlDvsNestElem;
+template <typename T_Elem, std::size_t N_MaxSize>
+struct VlDvsNestElem<VlQueue<T_Elem, N_MaxSize>> final {
+    using type = T_Elem;
+};
+template <typename T_Elem, std::size_t N_Depth>
+struct VlDvsNestElem<VlUnpacked<T_Elem, N_Depth>> final {
+    using type = T_Elem;
+};
+/// The traits of a nested array of T_Value whose dimensions are reached through members of
+/// unpacked structs: per dimension, the member of its elements that is the next, or VlDvsNoVia
+template <typename T_Value, typename... T_Vias>
+struct VlDvsNestPath;
+template <typename T_Elem, typename T_Via, typename... T_Rest>
+struct VlDvsNestStep final {
+    using Member =
+        typename std::decay<decltype(std::declval<T_Via&>()(std::declval<T_Elem&>()))>::type;
+    using Next = VlDvsNestPath<Member, T_Rest...>;
+    using Traits = VlDvsNestMember<T_Elem, T_Via, typename Next::Traits>;
+    static void init(const T_Via& via, const T_Rest&... rest) {
+        Traits::get(&via);
+        Next::init(rest...);
+    }
+};
+template <typename T_Elem, typename... T_Rest>
+struct VlDvsNestStep<T_Elem, VlDvsNoVia, T_Rest...> final {
+    using Next = VlDvsNestPath<T_Elem, T_Rest...>;
+    using Traits = typename Next::Traits;
+    static void init(const VlDvsNoVia&, const T_Rest&... rest) { Next::init(rest...); }
+};
+template <typename T_Value>
+struct VlDvsNestPath<T_Value> final {
+    using Traits = VlDvsNest<T_Value>;
+    static void init() {}
+};
+template <typename T_Value, typename T_Via, typename... T_Rest>
+struct VlDvsNestPath<T_Value, T_Via, T_Rest...> final {
+    using Step = VlDvsNestStep<typename VlDvsNestElem<T_Value>::type, T_Via, T_Rest...>;
+    using Traits = VlDvsNestDim<T_Value, typename Step::Traits>;
+    static void init(const T_Via& via, const T_Rest&... rest) { Step::init(via, rest...); }
+};
+/// A nested array reached through members of unpacked structs, of traits T_Traits: passed to
+/// vlDvsNested, vlDvsNestIndex, vlDvsNestRows and vlDvsNestOuter in place of the array
+template <typename T_Value, typename T_Traits>
+struct VlDvsNestVia final {
+    T_Value& value;
+};
+template <typename T_Value, typename... T_Vias>
+VlDvsNestVia<T_Value, typename VlDvsNestPath<T_Value, T_Vias...>::Traits>
+vlDvsNestVia(T_Value& value, const T_Vias&... vias) {
+    VlDvsNestPath<T_Value, T_Vias...>::init(vias...);
+    return {value};
+}
+/// The leaves of a nested array (VlDvsNest), read and written through 'get' (Leaf& -> leaf or
+/// member&): a problem array, sized from its outer size
+template <typename T_Nest, typename T_Get, typename T_Traits = VlDvsNest<T_Nest>>
+struct VlDvsNested final {
+    T_Nest& nest;
+    T_Get get;
+};
+template <typename T_Nest, typename T_Get>
+VlDvsNested<T_Nest, T_Get> vlDvsNested(T_Nest& nest, T_Get get) {
+    return {nest, get};
+}
+template <typename T_Nest, typename T_Traits, typename T_Get>
+VlDvsNested<T_Nest, T_Get, T_Traits> vlDvsNested(VlDvsNestVia<T_Nest, T_Traits> via, T_Get get) {
+    return {via.value, get};
+}
+template <typename T_Nest, typename T_Get, typename T_Traits>
+struct VlDvsVars<VlDvsNested<T_Nest, T_Get, T_Traits>> final {
+    // As VlDvsField: the array is the nested array, the accessor a static copy
+    using Nest = T_Traits;
+    using Member = typename std::decay<decltype(std::declval<T_Get>()(
+        std::declval<typename Nest::Leaf&>()))>::type;
+    static_assert(std::is_empty<T_Get>::value, "VlDvsNested accessor has no captures");
+    static constexpr std::size_t count = 0;
+    static constexpr std::size_t arrays = 1;
+    static constexpr std::size_t slots = 0;
+    static T_Get& get(const T_Get* initp = nullptr) {
+        static T_Get s_get{*initp};  // Initialized by addrs, before any read or write
+        return s_get;
+    }
+    static std::size_t size(const void* nestp) {
+        return Nest::count(*static_cast<const T_Nest*>(nestp));
+    }
+    static std::size_t derived(const void* nestp, std::size_t rows) {
+        return Nest::count(*static_cast<const T_Nest*>(nestp), rows);
+    }
+    // The leaves of new rows read as 0 (the buffer is cleared)
+    static void read(void* nestp, void* datap, std::size_t n) {
+        std::size_t i = 0;
+        auto func = [&](typename Nest::Leaf& leaf) {
+            if (i < n) static_cast<Member*>(datap)[i++] = get()(leaf);
+        };
+        Nest::each(*static_cast<T_Nest*>(nestp), func);
+    }
+    // In place, after the outer size is written (VlDvsNestOuter)
+    static void write(void* nestp, const void* datap, std::size_t n) {
+        std::size_t i = 0;
+        auto func = [&](typename Nest::Leaf& leaf) {
+            if (i < n) get()(leaf) = static_cast<const Member*>(datap)[i++];
+        };
+        Nest::each(*static_cast<T_Nest*>(nestp), func);
+    }
+    static void addrs(VlDvsNested<T_Nest, T_Get, T_Traits>& var, void**&, VlDvsArray*& arrayr,
+                      VlDvsSlot*&) {
+        get(&var.get);
+        *arrayr++ = VlDvsArray{&var.nest, sizeof(Member), size, read, write, derived};
+    }
+};
+/// The index of each leaf of a nested array (VlDvsNest) in its dimension N_Dim, read only
+template <std::size_t N_Dim, typename T_Nest, typename T_Traits = VlDvsNest<T_Nest>>
+struct VlDvsNestIndex final {
+    T_Nest& nest;
+};
+template <std::size_t N_Dim, typename T_Nest>
+VlDvsNestIndex<N_Dim, T_Nest> vlDvsNestIndex(T_Nest& nest) {
+    return {nest};
+}
+template <std::size_t N_Dim, typename T_Nest, typename T_Traits>
+VlDvsNestIndex<N_Dim, T_Nest, T_Traits> vlDvsNestIndex(VlDvsNestVia<T_Nest, T_Traits> via) {
+    return {via.value};
+}
+template <std::size_t N_Dim, typename T_Nest, typename T_Traits>
+struct VlDvsVars<VlDvsNestIndex<N_Dim, T_Nest, T_Traits>> final {
+    using Nest = T_Traits;
+    static constexpr std::size_t count = 0;
+    static constexpr std::size_t arrays = 1;
+    static constexpr std::size_t slots = 0;
+    static std::size_t size(const void* nestp) {
+        return Nest::count(*static_cast<const T_Nest*>(nestp));
+    }
+    static std::size_t derived(const void* nestp, std::size_t rows) {
+        return Nest::count(*static_cast<const T_Nest*>(nestp), rows);
+    }
+    // Of the leaves of the rows its outer size leaves, new rows' included
+    static void read(void* nestp, void* datap, std::size_t n) {
+        const T_Nest& nest = *static_cast<const T_Nest*>(nestp);
+        // New rows, until their leaves are n (as their sizes are, if their leaves are none)
+        const std::size_t size = Nest::size(nest);
+        std::size_t rows = size;
+        while (Nest::count(nest, rows) < n && rows < size + n) ++rows;
+        std::size_t i = 0;
+        auto func = [&](IData index) {
+            if (i < n) static_cast<IData*>(datap)[i++] = index;
+        };
+        Nest::indices(nest, rows, N_Dim, func);
+    }
+    static void write(void*, const void*, std::size_t) {}
+    static void addrs(VlDvsNestIndex<N_Dim, T_Nest, T_Traits>& var, void**&, VlDvsArray*& arrayr,
+                      VlDvsSlot*&) {
+        *arrayr++ = VlDvsArray{&var.nest, sizeof(IData), size, read, write, derived};
+    }
+};
+/// The size of each row of a nested array (VlDvsNest), read only: a problem array of its
+/// outer size
+template <typename T_Nest, typename T_Traits = VlDvsNest<T_Nest>>
+struct VlDvsNestRows final {
+    T_Nest& nest;
+};
+template <typename T_Nest>
+VlDvsNestRows<T_Nest> vlDvsNestRows(T_Nest& nest) {
+    return {nest};
+}
+template <typename T_Nest, typename T_Traits>
+VlDvsNestRows<T_Nest, T_Traits> vlDvsNestRows(VlDvsNestVia<T_Nest, T_Traits> via) {
+    return {via.value};
+}
+template <typename T_Nest, typename T_Traits>
+struct VlDvsVars<VlDvsNestRows<T_Nest, T_Traits>> final {
+    using Nest = T_Traits;
+    static constexpr std::size_t count = 0;
+    static constexpr std::size_t arrays = 1;
+    static constexpr std::size_t slots = 0;
+    static std::size_t size(const void* nestp) {
+        return Nest::size(*static_cast<const T_Nest*>(nestp));
+    }
+    static std::size_t derived(const void*, std::size_t rows) { return rows; }
+    static void read(void* nestp, void* datap, std::size_t n) {
+        const T_Nest& nest = *static_cast<const T_Nest*>(nestp);
+        for (std::size_t i = 0; i < n; ++i) {
+            static_cast<IData*>(datap)[i] = static_cast<IData>(Nest::rowSize(nest, i));
+        }
+    }
+    static void write(void*, const void*, std::size_t) {}
+    static void addrs(VlDvsNestRows<T_Nest, T_Traits>& var, void**&, VlDvsArray*& arrayr,
+                      VlDvsSlot*&) {
+        *arrayr++ = VlDvsArray{&var.nest, sizeof(IData), size, read, write, derived};
+    }
+};
+/// The outer size of a nested array (VlDvsNest) whose size() is constrained: a problem array
+/// whose elements are not read; written first, resizing it at the back (IEEE 1800-2023 18.4)
+template <typename T_Nest, typename T_Traits = VlDvsNest<T_Nest>>
+struct VlDvsNestOuter final {
+    T_Nest& nest;
+};
+template <typename T_Nest>
+VlDvsNestOuter<T_Nest> vlDvsNestOuter(T_Nest& nest) {
+    return {nest};
+}
+template <typename T_Nest, typename T_Traits>
+VlDvsNestOuter<T_Nest, T_Traits> vlDvsNestOuter(VlDvsNestVia<T_Nest, T_Traits> via) {
+    return {via.value};
+}
+template <typename T_Nest, typename T_Traits>
+struct VlDvsVars<VlDvsNestOuter<T_Nest, T_Traits>> final {
+    using Nest = T_Traits;
+    static constexpr std::size_t count = 0;
+    static constexpr std::size_t arrays = 1;
+    static constexpr std::size_t slots = 0;
+    static std::size_t size(const void* nestp) {
+        return Nest::size(*static_cast<const T_Nest*>(nestp));
+    }
+    static void read(void*, void*, std::size_t) {}
+    static void write(void* nestp, const void*, std::size_t n) {
+        T_Nest& nest = *static_cast<T_Nest*>(nestp);
+        if (n != Nest::size(nest)) Nest::resize(nest, n);
+    }
+    static void addrs(VlDvsNestOuter<T_Nest, T_Traits>& var, void**&, VlDvsArray*& arrayr,
+                      VlDvsSlot*&) {
+        *arrayr++ = VlDvsArray{&var.nest, sizeof(CData), size, read, write, nullptr, true};
     }
 };
 /// A member of the elements of a dynamic array or queue of unpacked structs, read and written

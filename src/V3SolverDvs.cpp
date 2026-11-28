@@ -31,8 +31,9 @@
 // Constraints across objects (IEEE 1800-2023 18.5.8) are solved from parts.
 // A class with rand class handles (slots), the class of a slot, and the
 // classes derived from them, each have a part: the problem of the class's own
-// constraint blocks, whose variables are exported and which reads those of
-// other objects through its slots (V3SolverDvsBuild.cpp). Its virtual
+// constraint blocks, whose variables are exported (with the dynamic arrays
+// that other objects' constraints read, found before lowering) and which reads
+// those of other objects through its slots (V3SolverDvsBuild.cpp). Its virtual
 // __Vdvs_part method evaluates the part's state values, registers the part
 // of the object (VL_DVS_PART), and then that of the object of each non-null
 // slot. As the method is virtual, an object registers the part of its actual
@@ -91,6 +92,9 @@ class SolverDvsLowering final : public V3SolverLowering {
     std::map<const AstClass*, bool> m_partRecursive;  // Cache, see partRecursive()
     std::vector<const AstClass*> m_classps;  // All classes, for partRecursive()
     std::set<const AstNode*> m_stateCallps;  // Calls in constraints evaluated before the call
+    // The arrays that the parts of classes export: those another object's constraints read
+    // (DvsSite::arrayExportsp, arrayExports())
+    std::set<const AstVar*> m_arrayExports;
 
 public:
     // CONSTRUCTORS
@@ -105,9 +109,12 @@ public:
         });
         v3Global.rootp()->foreach([&](AstConstraint* constrp) {
             foldIsUnbounded(constrp->itemsp());
+            foldLocatorSize(constrp->itemsp());
+            unrollReductions(constrp->itemsp());
             // Not those not solved
             if (!isClone(constrp)) inlineFuncs(constrp->itemsp());
         });
+        arrayExports();
     }
     ~SolverDvsLowering() override = default;
 
@@ -117,11 +124,105 @@ private:
     static bool isClone(const AstConstraint* constrp) {
         return constrp->name().find(GLOBAL_CONSTRAINT_SEPARATOR) != std::string::npos;
     }
+    // Find the arrays that the parts of classes export (dvsIsArrayExport): those that another
+    // object's constraints read, through rand handles ('s.q', as V3SolverDvsCheck accepts an
+    // import), in the class's constraint blocks or the inline constraints of a randomize()
+    // with {...}; and in those of a randomize() with {...}, the object's own, which a site
+    // part imports. Known before any site is lowered, so the array layout of a class is the
+    // same in its part and in its importers' (V3SolverDvsBuild arrayLayout()).
+    void arrayExports() {
+        if (!dvsArrayImports()) return;
+        // The class declaring each member
+        std::map<const AstVar*, const AstClass*> owners;
+        v3Global.rootp()->foreach([&](const AstClass* classp) {
+            for (const AstNode* itemp = classp->membersp(); itemp; itemp = itemp->nextp()) {
+                if (const AstVar* const varp = VN_CAST(itemp, Var)) owners.emplace(varp, classp);
+            }
+        });
+        // Of classp, or of a class it extends
+        const auto memberOf = [&](const AstVar* varp, const AstClass* classp) {
+            const auto it = owners.find(varp);
+            return it != owners.end()
+                   && (it->second == classp || AstClass::isClassExtendedFrom(classp, it->second));
+        };
+        // In inline constraints, the object randomized, before V3Randomize captures it
+        const auto isObject = [](const AstNodeExpr* nodep) {
+            const AstLambdaArgRef* const argp = VN_CAST(nodep, LambdaArgRef);
+            return argp && !argp->index();
+        };
+        // Whether nodep is a slot path (dvsIsSlotPath): from this object, or in inline
+        // constraints from the object randomized, a member of classp if a variable reference
+        // (a randomize() with {...} on this object)
+        const auto isSlotPath = [&](const AstNodeExpr* nodep, bool inlined,
+                                    const AstClass* classp) {
+            while (true) {
+                const AstCMethodHard* const atp = VN_CAST(nodep, CMethodHard);
+                if (const AstArraySel* const selp = VN_CAST(nodep, ArraySel)) {
+                    nodep = selp->fromp();
+                    continue;
+                } else if (atp && atp->method() == VCMethod::ARRAY_AT) {
+                    nodep = atp->fromp();
+                    continue;
+                }
+                const AstNodeVarRef* const refp = VN_CAST(nodep, NodeVarRef);
+                const AstMemberRef* const selp = VN_CAST(nodep, MemberRef);
+                const AstVar* const varp = refp ? refp->varp() : selp ? selp->varp() : nullptr;
+                if (!varp || !varp->rand().isRandomizable() || varp->lifetime().isStatic()
+                    || !dvsHandleClassp(varp->dtypep())) {
+                    return false;
+                }
+                if (refp)
+                    return inlined ? classp && memberOf(varp, classp) : varp->isClassMember();
+                if (inlined && isObject(selp->fromp())) return true;
+                nodep = selp->fromp();
+            }
+        };
+        // The reads of another object's arrays in itemsp; if inlined, inline constraints, and
+        // the reads of the object's own arrays (of classp if a randomize() with {...} on this
+        // object)
+        const auto addReads = [&](AstNode* itemsp, bool inlined, const AstClass* classp) {
+            itemsp->foreachAndNext([&](const AstNodeExpr* nodep) {
+                const AstMemberRef* const selp = VN_CAST(nodep, MemberRef);
+                const AstVarRef* const refp = VN_CAST(nodep, VarRef);
+                if (selp && dvsIsArrayExport(selp->varp())
+                    && ((inlined && isObject(selp->fromp()))
+                        || isSlotPath(selp->fromp(), inlined, classp))) {
+                    m_arrayExports.insert(selp->varp());
+                } else if (refp && classp && dvsIsArrayExport(refp->varp())
+                           && memberOf(refp->varp(), classp)) {
+                    m_arrayExports.insert(refp->varp());
+                }
+            });
+        };
+        v3Global.rootp()->foreach([&](AstConstraint* constrp) {
+            if (!isClone(constrp) && constrp->itemsp()) {
+                addReads(constrp->itemsp(), false, nullptr);
+            }
+        });
+        // The inline constraints, before V3Randomize captures the caller's variables: of a
+        // randomize() with {...} on this object, its members are variable references of its
+        // class or a base class; on another object, members of the object randomized
+        v3Global.rootp()->foreach([&](AstClass* classp) {
+            classp->foreach([&](AstNodeFTaskRef* callp) {
+                if (VN_IS(callp, MethodCall) || callp->name() != "randomize" || !callp->withp()) {
+                    return;
+                }
+                if (callp->classOrPackagep() && callp->classOrPackagep()->name() == "std") return;
+                addReads(callp->withp()->exprp(), true, classp);
+            });
+        });
+        v3Global.rootp()->foreach([&](AstMethodCall* callp) {
+            if (callp->name() == "randomize" && callp->withp()) {
+                addReads(callp->withp()->exprp(), true, nullptr);
+            }
+        });
+    }
     // The site of a randomize() of classp: the constraint blocks of the class, a block of a
     // derived class replacing that of the same name of its base (IEEE 1800-2023 18.5.2)
     DvsSite classSite(AstClass* classp, FileLine* flp, bool checkOnly) const {
         DvsSite site{classp, flp, {}, checkOnly};
         site.staticRandModeVarp = m_modeVars.staticRandModeVarp(classp);
+        site.arrayExportsp = &m_arrayExports;
         std::map<std::string, const AstConstraint*> blocks;  // The block of each name
         classp->foreachMember([&](AstClass*, AstConstraint* constrp) {
             blocks[constrp->name()] = constrp;  // A base class's first
@@ -316,6 +417,7 @@ private:
         });
         DvsSite site{classp, flp, {{itemsp, nullptr, 0}}, false};
         site.staticRandModeVarp = m_modeVars.staticRandModeVarp(classp);
+        site.arrayExportsp = &m_arrayExports;
         site.part = true;
         site.inlinePart = true;
         AstNodeExpr* const sitePartp = dvsNewPartCallp(site, funcp, false);
@@ -426,6 +528,188 @@ private:
                 nodep->replaceWith(new AstConst{nodep->fileline(), AstConst::BitFalse{}});
                 pushDeletep(nodep);
             });
+        }
+    }
+
+    // 'a.find(...) with (c).size()' is the number of elements for which c holds: replaced,
+    // before the items are checked, by the reduction 'a.sum() with (c ? 1 : 0)', which
+    // V3SolverDvsBuild maps (also for find_index, whose result has as many entries). The size
+    // of find_first/find_last (and _index) is that sum, 0 or more, folded to 0 or 1. Other
+    // reads of the result of a locator method stay unsupported (V3SolverDvsCheck).
+    void foldLocatorSize(AstNode* itemsp) {
+        std::vector<AstCMethodHard*> sizeps;
+        for (AstNode* itemp = itemsp; itemp; itemp = itemp->nextp()) {
+            itemp->foreach([&](AstCMethodHard* sizep) {
+                if (sizep->method() == VCMethod::DYN_SIZE) sizeps.push_back(sizep);
+            });
+        }
+        // Innermost first, as the tree of one is moved into that of another
+        for (auto it = sizeps.rbegin(); it != sizeps.rend(); ++it) {
+            AstCMethodHard* const sizep = *it;
+            AstCMethodHard* const findp = VN_CAST(sizep->fromp(), CMethodHard);
+            if (!findp || !findp->withp()) continue;
+            bool atMostOne;
+            switch (findp->method()) {
+            case VCMethod::ARRAY_FIND:
+            case VCMethod::ARRAY_FIND_INDEX: atMostOne = false; break;
+            case VCMethod::ARRAY_FIND_FIRST:
+            case VCMethod::ARRAY_FIND_FIRST_INDEX:
+            case VCMethod::ARRAY_FIND_LAST:
+            case VCMethod::ARRAY_FIND_LAST_INDEX: atMostOne = true; break;
+            default: continue;
+            }
+            FileLine* const flp = sizep->fileline();
+            AstWith* const withp = findp->withp()->unlinkFrBack();
+            AstNodeExpr* const condp = VN_AS(withp->exprp(), NodeExpr)->unlinkFrBack();
+            const auto intp = [&](uint32_t value) {
+                // Sized, as an unsized one adds a dtype of another minimum width
+                AstConst* const constp = new AstConst{flp, AstConst::WidthedValue{}, 32, value};
+                constp->dtypeFrom(sizep);  // int
+                return constp;
+            };
+            // Marked as V3Randomize marks the nodes it replaces (AstNodeExpr::user1())
+            const bool dependent = sizep->user1();
+            AstCond* const countp = new AstCond{flp, condp, intp(1), intp(0)};
+            countp->dtypeFrom(sizep);
+            countp->user1(condp->user1());
+            withp->addExprp(countp);
+            withp->dtypeFrom(sizep);
+            AstCMethodHard* const sump
+                = new AstCMethodHard{flp, findp->fromp()->unlinkFrBack(), VCMethod::ARRAY_R_SUM};
+            sump->withp(withp);
+            sump->dtypeFrom(sizep);
+            sump->user1(dependent);
+            AstNodeExpr* resultp = sump;
+            if (atMostOne) {
+                AstNeq* const anyp = new AstNeq{flp, sump, intp(0)};
+                anyp->user1(dependent);
+                resultp = new AstCond{flp, anyp, intp(1), intp(0)};
+                resultp->user1(dependent);
+            }
+            resultp->dtypeFrom(sizep);  // int
+            sizep->replaceWith(resultp);
+            pushDeletep(sizep);
+        }
+    }
+
+    // Add the AstNodeExpr::user1() marks of the expressions that read one that has it
+    static bool markDependentUp(AstNode* nodep) {
+        bool dependent = false;
+        for (AstNode* const childp :
+             {nodep->op1p(), nodep->op2p(), nodep->op3p(), nodep->op4p()}) {
+            for (AstNode* itemp = childp; itemp; itemp = itemp->nextp()) {
+                if (markDependentUp(itemp)) dependent = true;
+            }
+        }
+        if (!VN_IS(nodep, NodeExpr)) return false;
+        if (dependent && !VN_IS(nodep, NodeVarRef)) nodep->user1(true);
+        return nodep->user1();
+    }
+    // Mark nodep, and the expressions it is an operand of, as depending on a random variable
+    static void markDependentAbove(AstNode* nodep) {
+        while (VN_IS(nodep, NodeExpr)) {
+            nodep->user1(true);
+            AstNode* backp = nodep->backp();
+            while (backp && backp->nextp() == nodep) {  // Up a list, to its parent
+                nodep = backp;
+                backp = nodep->backp();
+            }
+            nodep = backp;
+        }
+    }
+    // A reduction with a 'with' clause over a fixed-size array (indexed from 0) of unpacked
+    // structs is unrolled into its terms, each the 'with' expression of one element, as
+    // 'a[0].m' and the like are mapped where 'item.m' is not; so is one over such an array
+    // that is not random, whose 'with' expression reads a random variable ('a[0] > r').
+    // Others are left as they are, for V3SolverDvsCheck; one whose 'with' expression reads a
+    // random variable is marked so (AstNodeExpr::user1()), even if its array is not random,
+    // so it is not evaluated before the call.
+    void unrollReductions(AstNode* itemsp) {
+        std::vector<AstCMethodHard*> callps;
+        for (AstNode* itemp = itemsp; itemp; itemp = itemp->nextp()) {
+            itemp->foreach([&](AstCMethodHard* callp) { callps.push_back(callp); });
+        }
+        // Innermost first, as the tree of one is cloned into that of another
+        for (auto it = callps.rbegin(); it != callps.rend(); ++it) {
+            AstCMethodHard* const callp = *it;
+            AstWith* const withp = callp->withp();
+            if (!withp) continue;
+            switch (callp->method()) {
+            case VCMethod::ARRAY_R_AND:
+            case VCMethod::ARRAY_R_OR:
+            case VCMethod::ARRAY_R_PRODUCT:
+            case VCMethod::ARRAY_R_SUM:
+            case VCMethod::ARRAY_R_XOR: break;
+            default: continue;
+            }
+            AstNodeExpr* const bodyp = VN_AS(withp->exprp(), NodeExpr);
+            const bool bodyDependent
+                = bodyp->exists([](const AstNodeExpr* nodep) { return nodep->user1(); });
+            const bool stateArray = !callp->fromp()->user1() && bodyDependent;
+            const AstUnpackArrayDType* const adtypep
+                = VN_CAST(callp->fromp()->dtypep()->skipRefp(), UnpackArrayDType);
+            const AstStructDType* const structp
+                = adtypep ? VN_CAST(adtypep->subDTypep()->skipRefp(), StructDType) : nullptr;
+            if (!adtypep || adtypep->lo() != 0 || adtypep->elementsConst() < 1
+                || (!stateArray && (!structp || structp->packed()))) {
+                if (bodyDependent && !callp->user1()) markDependentAbove(callp);
+                continue;
+            }
+            FileLine* const flp = callp->fileline();
+            AstNodeExpr* resultp = nullptr;
+            for (int i = 0; i < adtypep->elementsConst(); ++i) {
+                AstNodeExpr* termp = bodyp->cloneTree(false);
+                // The arguments of this 'with', not of one nested in its expression
+                std::set<const AstLambdaArgRef*> nested;
+                termp->foreach([&](AstWith* innerp) {
+                    innerp->foreach([&](const AstLambdaArgRef* refp) { nested.insert(refp); });
+                });
+                std::vector<AstLambdaArgRef*> argps;
+                const auto addArg = [&](AstLambdaArgRef* refp) {
+                    if (!nested.count(refp)) argps.push_back(refp);
+                };
+                termp->foreach(addArg);
+                for (AstLambdaArgRef* const refp : argps) {
+                    AstNodeExpr* newp;
+                    if (refp->index()) {
+                        V3Number num{refp, refp->width()};
+                        num.setQuad(i);
+                        num.isSigned(refp->isSigned());
+                        newp = new AstConst{refp->fileline(), num};
+                    } else {
+                        AstConst* const indexp
+                            = new AstConst{refp->fileline(), AstConst::WidthedValue{}, 32,
+                                           static_cast<uint32_t>(i)};
+                        AstNodeExpr* const fromp = callp->fromp()->cloneTree(false);
+                        newp = new AstArraySel{refp->fileline(), fromp, indexp};
+                        newp->user1(fromp->user1());
+                    }
+                    newp->dtypeFrom(refp);
+                    if (termp == refp) {
+                        termp = newp;
+                    } else {
+                        refp->replaceWith(newp);
+                    }
+                    VL_DO_DANGLING(refp->deleteTree(), refp);
+                }
+                if (!resultp) {
+                    resultp = termp;
+                    continue;
+                }
+                switch (callp->method()) {
+                case VCMethod::ARRAY_R_AND: resultp = new AstAnd{flp, resultp, termp}; break;
+                case VCMethod::ARRAY_R_OR: resultp = new AstOr{flp, resultp, termp}; break;
+                case VCMethod::ARRAY_R_PRODUCT: resultp = new AstMul{flp, resultp, termp}; break;
+                case VCMethod::ARRAY_R_SUM: resultp = new AstAdd{flp, resultp, termp}; break;
+                default: resultp = new AstXor{flp, resultp, termp}; break;
+                }
+                resultp->dtypeFrom(callp);
+            }
+            // Marked as V3Randomize marks the nodes it replaces (AstNodeExpr::user1())
+            markDependentUp(resultp);
+            callp->replaceWith(resultp);
+            pushDeletep(callp);
+            if (resultp->user1()) markDependentAbove(resultp);
         }
     }
 
@@ -614,6 +898,21 @@ private:
         for (AstNode* itemp = itemsp; itemp; itemp = itemp->nextp()) {
             inlineCalls(itemp, loopVarps, 0);
         }
+        // The size of an element of a nested array is not solved: a state value, with the
+        // warning of the SMT back-end (without the instance, as it reports it)
+        for (AstNode* itemp = itemsp; itemp; itemp = itemp->nextp()) {
+            itemp->foreach([&](AstCMethodHard* callp) {
+                if (callp->method() != VCMethod::DYN_SIZE || !callp->user1()
+                    || !dvsNestedPath(callp->fromp())) {
+                    return;
+                }
+                callp->fileline()->v3warn(
+                    CONSTRAINTIGN, "Unsupported: randomizing this expression, treating as state");
+                m_stateCallps.insert(callp);
+                callp->user1(false);
+                remarkAbove(callp);
+            });
+        }
     }
 
     // In this.randomize() with {...}, the caller's object is the one randomized: make its
@@ -705,6 +1004,8 @@ public:
             capturedTreep = ownRandMembers(capturedTreep, thisVarp);
         }
         foldIsUnbounded(capturedTreep);
+        foldLocatorSize(capturedTreep);
+        unrollReductions(capturedTreep);
         inlineFuncs(capturedTreep);
         for (AstNode* itemp = capturedTreep; itemp; itemp = itemp->nextp()) {
             markRandDependent(itemp);
@@ -736,6 +1037,8 @@ public:
             if (varp && varp->isStdRandomizeArg()) varp->rand(VRandAttr::RAND);
         }
         foldIsUnbounded(capturedTreep);
+        foldLocatorSize(capturedTreep);
+        unrollReductions(capturedTreep);
         inlineFuncs(capturedTreep);
         for (AstNode* itemp = capturedTreep; itemp; itemp = itemp->nextp()) {
             markRandDependent(itemp);

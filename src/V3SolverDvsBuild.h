@@ -26,6 +26,7 @@
 
 #include "V3Ast.h"
 
+#include <set>
 #include <vector>
 
 //######################################################################
@@ -51,6 +52,9 @@ struct DvsSite final {
     AstVar* stdrandp = nullptr;
     // The static rand_mode() array of classp (RandModeVars::staticRandModeVarp), if any
     AstVar* staticRandModeVarp = nullptr;
+    // With part: the arrays that the parts of classes export (dvsIsArrayExport), those that
+    // another object's constraints read, from V3SolverDvs; nullptr if none
+    const std::set<const AstVar*>* arrayExportsp = nullptr;
 
     bool hasItems() const {
         for (const Block& block : blocks) {
@@ -96,6 +100,56 @@ bool dvsAssocLeaves(const AstNodeDType* dtypep) VL_MT_DISABLED;
 // key is read only to select an element, not as a value
 bool dvsAssocOrdinalKeys(const AstNodeDType* dtypep) VL_MT_DISABLED;
 
+// The members of unpacked structs through which the dimensions of a nested array are reached
+// ('q[i].m[j]'): per dimension but the last, the member of its elements that is the next
+// dimension, or nullptr if the elements are; no trailing nullptr (none for a nested array of
+// dimensions only)
+using DvsNestVias = std::vector<const AstMemberDType*>;
+
+// The dimensions of dtypep if it is a nested array, through vias: dynamic arrays, queues and
+// fixed-size unpacked arrays of them, at least two dimensions and one of them dynamic, of leaves
+// that are not arrays (VlDvsNest in verilated_solver_dvs.h); else 0
+uint32_t dvsNestedDims(const AstNodeDType* dtypep, const DvsNestVias& vias = {}) VL_MT_DISABLED;
+
+// The leaves of dtypep, a nested array (dvsNestedDims) through vias
+const AstNodeDType* dvsNestedLeafDTypep(const AstNodeDType* dtypep,
+                                        const DvsNestVias& vias = {}) VL_MT_DISABLED;
+
+// The elements of each dimension of dtypep, a nested array (dvsNestedDims) through vias, the
+// last the leaves
+std::vector<const AstNodeDType*> dvsNestedElemDTypes(const AstNodeDType* dtypep,
+                                                     const DvsNestVias& vias) VL_MT_DISABLED;
+
+// Why the builder cannot solve a nested array of dtypep (dvsNestedDims) through vias, its
+// leaves random if rand, or "" if it can
+std::string dvsNestedUnsupported(const AstNodeDType* dtypep, bool rand,
+                                 const DvsNestVias& vias = {}) VL_MT_DISABLED;
+
+// If nodep selects an element of a nested array (dvsNestedDims), at any depth, through
+// selects of its dimensions and members of unpacked structs that are dimensions: the nested
+// array (the outermost one), and if indicesp, its indices outermost first, and if viasp, the
+// members; else nullptr
+AstNodeExpr* dvsNestedPath(AstNodeExpr* nodep, std::vector<AstNodeExpr*>* indicesp = nullptr,
+                           DvsNestVias* viasp = nullptr) VL_MT_DISABLED;
+
+// The member of unpacked structs that a StructSel selects, or nullptr if not one
+const AstMemberDType* dvsStructSelMemberp(const AstStructSel* selp) VL_MT_DISABLED;
+
+// If nodep is a member of a random variable of unpacked structs, through rand members and
+// elements of fixed-size unpacked arrays of them ('s.q', 'sa[i].q'): the variable's VarRef,
+// else nullptr. Its indices are not checked.
+AstVarRef* dvsRandPathBase(const AstNodeExpr* nodep) VL_MT_DISABLED;
+
+// Why the builder cannot solve dtypep, a rand member of an unpacked struct that is a dynamic
+// array, queue, associative or nested array (problem arrays of its own), or "" if it can
+std::string dvsMemberArrayUnsupported(const AstNodeDType* dtypep) VL_MT_DISABLED;
+
+// If nodep, a 'foreach', iterates a dynamic array or queue variable of unpacked structs with no
+// members of their own to solve, whose body reads a nested array through a member of its
+// elements (dvsNestedPath): the first such read, its base the variable; else nullptr. It is a
+// 'foreach' over the rows of that nested array (V3SolverDvsBuild addNestedForeach()).
+AstNodeExpr* dvsNestedRowsForeach(const AstConstraintForeach* nodep) VL_MT_DISABLED;
+
 // True if the builder can map nodep, a constraint expression, to a dv-solve operator
 bool dvsIsMappable(const AstNodeExpr* nodep) VL_MT_DISABLED;
 
@@ -106,6 +160,14 @@ bool dvsSiteSupported(const DvsSite& site) VL_MT_DISABLED;
 // The class of a class handle of dtypep, or of the elements of a fixed-size unpacked array, a
 // dynamic array or a queue of them; else nullptr
 AstClass* dvsHandleClassp(const AstNodeDType* dtypep) VL_MT_DISABLED;
+
+// True if dv-solve imports arrays across objects (DVS_HAS_ARRAY_IMPORTS)
+bool dvsArrayImports() VL_MT_DISABLED;
+
+// Whether varp may be an array export of the part of its class: a rand dynamic array or queue
+// of integral scalars of at most 64 bits, that the builder solves in a part. Those that
+// another object's constraints read are exported (DvsSite::arrayExportsp).
+bool dvsIsArrayExport(const AstVar* varp) VL_MT_DISABLED;
 
 // True if dtypep is a dynamic array or queue of class handles: a slot array
 bool dvsIsSlotArray(const AstNodeDType* dtypep) VL_MT_DISABLED;

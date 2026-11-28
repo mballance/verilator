@@ -1,0 +1,55 @@
+%Warning-CONSTRAINTIGN: t/t_dvs_nested_array_unsup.v:24:48: Unsupported: randomizing this expression, treating as state
+   24 |   constraint c_inner {foreach (q3[i]) q3[i][0].size() == 2;}
+      |                                                ^~~~
+                        ... For warning description see https://verilator.org/warn/CONSTRAINTIGN?v=latest
+                        ... Use "/* verilator lint_off CONSTRAINTIGN */" and lint_on around source to disable this message.
+%Error: t/t_dvs_nested_array_unsup.v:16:22: Unsupported: 'foreach' over some dimensions of a nested array, other than its first or all of them with --solver-dvs
+                                          : ... note: In instance 't'
+   16 |   constraint c_some {foreach (q3[i, j]) q3[i][j][0] == 1;}
+      |                      ^~~~~~~
+        ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
+%Error: t/t_dvs_nested_array_unsup.v:17:26: Unsupported: array reduction over a random nested array, or an element of one with --solver-dvs
+                                          : ... note: In instance 't'
+   17 |   constraint c_sum {q[0].sum() == 3;}
+      |                          ^~~
+%Error: t/t_dvs_nested_array_unsup.v:18:26: Unsupported: 'inside' over a random nested array, or an element of one with --solver-dvs
+                                          : ... note: In instance 't'
+   18 |   constraint c_inside {x inside {q[1]};}
+      |                          ^~~~~~
+%Error: t/t_dvs_nested_array_unsup.v:19:30: Unsupported: 'dist' of an element of a nested array with --solver-dvs
+                                          : ... note: In instance 't'
+   19 |   constraint c_dist {q[0][0] dist {1 := 1, 2 := 2};}
+      |                              ^~~~
+%Error: t/t_dvs_nested_array_unsup.v:20:36: Unsupported: 'unique' of a nested array, or an element of one with --solver-dvs
+                                          : ... note: In instance 't'
+   20 |   constraint c_unique {unique {q[0][0], x};}
+      |                                    ^
+%Error: t/t_dvs_nested_array_unsup.v:21:31: Unsupported: 'solve before' of an element of a nested array other than a leaf with --solver-dvs
+                                          : ... note: In instance 't'
+   21 |   constraint c_before {solve r[0] before x;}
+      |                               ^
+%Error: t/t_dvs_nested_array_unsup.v:22:31: Unsupported: nested array of values wider than 64 bits with --solver-dvs
+                                          : ... note: In instance 't'
+   22 |   constraint c_wide {foreach (w[i, j]) w[i][j] != 0;}
+      |                               ^
+%Error: t/t_dvs_nested_array_unsup.v:22:40: Unsupported: nested array of values wider than 64 bits with --solver-dvs
+                                          : ... note: In instance 't'
+   22 |   constraint c_wide {foreach (w[i, j]) w[i][j] != 0;}
+      |                                        ^
+%Error: t/t_dvs_nested_array_unsup.v:23:29: Unsupported: nested array with a fixed-size dimension whose indices do not start at 0 with --solver-dvs
+                                          : ... note: In instance 't'
+   23 |   constraint c_lo {foreach (a[i, j]) a[i][j] == 0;}
+      |                             ^
+%Error: t/t_dvs_nested_array_unsup.v:23:38: Unsupported: nested array with a fixed-size dimension whose indices do not start at 0 with --solver-dvs
+                                          : ... note: In instance 't'
+   23 |   constraint c_lo {foreach (a[i, j]) a[i][j] == 0;}
+      |                                      ^
+%Error: t/t_dvs_nested_array_unsup.v:24:48: Unsupported: size of an element of a nested array other than a row, at the index of a 'foreach' over a dynamic array with --solver-dvs
+                                          : ... note: In instance 't'
+   24 |   constraint c_inner {foreach (q3[i]) q3[i][0].size() == 2;}
+      |                                                ^~~~
+%Error: t/t_dvs_nested_array_unsup.v:28:22: Unsupported: random member of type 'bit[7:0]$[]' of a struct that is an element of an array other than a fixed-size one with --solver-dvs
+                                          : ... note: In instance 't'
+   28 |   constraint c_rvia {rv[0].v[1] == 1;}
+      |                      ^~
+%Error: Exiting due to

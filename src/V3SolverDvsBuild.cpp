@@ -129,6 +129,18 @@
 // variable is the key, and 'a[i]' the element; 'a[k]' with any other key is
 // an OR over the elements of each one's value if its key is k, 0 if none.
 //
+// A nested array (dynamic arrays, queues and fixed-size unpacked arrays of
+// them, one dimension dynamic at least) is a problem array of its leaves in
+// row-major order (one per rand member of unpacked structs), and STATE ones of
+// each leaf's index in each dimension and of the size of each row (Nested). A
+// 'foreach' over all its dimensions is a dv-solve foreach over the leaves,
+// each loop variable the leaf's index; over its first, one over the rows. The
+// leaf at the loop's indices is the leaf of the loop; at any other indices, an
+// OR over the leaves of each one's value if its indices are those, 0 if none.
+// Its size() outside a 'foreach' over it is the size of a RAND array of its
+// outer size, from which the call sizes the others after the size phase. The
+// size of a row is a state value, as the SMT back-end reads it (V3SolverDvs).
+//
 // The part of a class (DvsSite::part) is the problem of its own constraint
 // blocks, for a solve across objects (IEEE 1800-2023 18.5.8):
 //  * Its slots are its rand class-handle members, an array of them one per
@@ -148,6 +160,15 @@
 //  * A random variable of an object reached through rand handles ('s.t.x')
 //    is an import: a problem variable bound to the slot path and to the index
 //    of the variable in the layout of the declared class of the last handle.
+//  * Its array exports are the dynamic arrays and queues of scalars of the
+//    class that another object's constraints read (V3SolverDvs finds them
+//    before lowering), in its array layout: the base class's, then the class's
+//    own in declaration order, so again a prefix. Such an array of an object
+//    reached through rand handles ('s.q'), or in a site part of the object
+//    randomized, is an import array: a problem array bound to the slot path and
+//    to the array's index in that layout, passed no argument. Its size() read
+//    outside a 'foreach' over it makes the exporter's size random; dv-solve
+//    resizes the exporter's array. An exporter's rand_mode() off holds its size.
 //  * Its STATE values are evaluated into members of the class rather than
 //    locals, as the part is registered by its __Vdvs_part method and solved
 //    after it returns (VL_DVS_PART, verilated_solver_dvs.h). A comparison of
@@ -186,13 +207,17 @@
 
 namespace {
 
-// Most soft constraints dv-solve solves: its active set is a 64-bit mask
+#ifndef DVS_HAS_MANY_SOFTS
+// Most soft constraints an older dv-solve solves: its active set was a 64-bit mask
 static constexpr size_t DVS_MAX_SOFTS = 64;
+#endif
 // Priority of the first soft constraint; each later one takes the next lower number, so
 // is more important (IEEE 1800-2023 18.5.13; dv-solve's priority 0 is the highest)
 static constexpr uint32_t DVS_FIRST_SOFT = 0xFFFFFFFF;
+#ifndef DVS_HAS_SOLVE_BEFORE
 // Most solve-before stages, set_var_order() takes a uint8_t
 static constexpr uint32_t DVS_MAX_STAGE = 255;
+#endif
 // Most slots of a part: their states are passed as a 64-bit mask
 static constexpr size_t DVS_MAX_SLOTS = 64;
 // Variable and array information: the width, and these flags (verilated_solver_dvs.h)
@@ -210,7 +235,8 @@ bool isDynArray(const AstNodeDType* dtypep) {
 // Whether varp is in the layout of the part of its class (exported)
 bool isLayoutVar(const AstVar* varp) {
     return varp->rand().isRandomizable() && !isDynArray(varp->dtypep())
-           && !dvsUnpackedStructp(varp->dtypep()) && dvsRandVarUnsupported(varp, true).empty();
+           && !dvsNestedDims(varp->dtypep()) && !dvsUnpackedStructp(varp->dtypep())
+           && dvsRandVarUnsupported(varp, true).empty();
 }
 
 // Whether the constraints of the site read a value wider than 64 bits other than through
@@ -272,12 +298,53 @@ class DvsProblemBuilder final {
         struct Step final {
             const AstMemberDType* memberp;  // The member, or nullptr for an element
             uint32_t index;  // The index of the element, in storage order
+            bool operator<(const Step& rhs) const {
+                return memberp != rhs.memberp
+                           ? std::less<const AstMemberDType*>{}(memberp, rhs.memberp)
+                           : index < rhs.index;
+            }
+            bool operator==(const Step& rhs) const {
+                return memberp == rhs.memberp && index == rhs.index;
+            }
         };
         std::vector<Step> path{};
+        // Of memberp, a member of fixed-size unpacked arrays: the element, in storage order
+        // (its problem array is that element of each element of varp), else -1
+        int32_t elem = -1;
         // varp is an associative array of leaves (dvsAssocLeaves): the problem array of its
         // leaves, or of memberp of them (VlDvsLeaves); or if ordinals, of their ordinals
         bool leaves = false;
         bool ordinals = false;
+        // varp is a nested array (dvsNestedDims): which problem array of it (Nested)
+        enum class Nest : uint8_t { NONE, LEAVES, INDEX, ROWS, OUTER };
+        Nest nest = Nest::NONE;
+        uint32_t dim = 0;  // Of Nest::INDEX, the dimension
+        DvsNestVias vias{};  // Of a nested array, the members its dimensions are reached through
+    };
+    // The problem arrays of a nested array (dvsNestedDims), passed through views of it
+    // (VlDvsNest in verilated_solver_dvs.h). Its leaves in row-major order, as a dynamic array
+    // of them is; each leaf's index in each dimension, the size of each row ('q[i].size()'),
+    // STATE; and once its size() is constrained, a RAND array of its outer size, whose
+    // elements are not read. The others are sized from it after the size phase: rows dropped
+    // at the back, new ones as a resize makes them.
+    struct Nested final {
+        uint32_t rowsId;  // Of the size of each row, sized as the outer dimension
+        int64_t outerId = -1;  // Of the outer size, if constrained, else -1
+        std::vector<uint32_t> leafIds;  // Of the leaves, one per member of unpacked structs
+        std::vector<const AstMemberDType*> members;  // Of each of leafIds, or nullptr
+        std::vector<uint32_t> indexIds;  // Of each leaf's index in each dimension
+        Arg arg;  // The variable passed
+        bool held = false;  // A STATE copy (addNestedHold)
+    };
+    // A random dynamic array, queue, associative array or nested array: its variable, and
+    // the path to it through members of unpacked structs and elements of fixed-size arrays
+    // of them (Arg::path; empty if the variable itself, 's.q' or 'sa[1].q' else)
+    using ArrayKey = std::pair<const AstVar*, std::vector<Arg::Step>>;
+    // A problem array of the members of the elements of an array of unpacked structs or class
+    // handles (arrayFields())
+    struct Field final {
+        const AstNode* memberp;  // The member: an AstMemberDType, or a member AstVar of a class
+        int32_t elem;  // Of a member of fixed-size unpacked arrays, its element (Arg::elem)
     };
 
     // MEMBERS
@@ -293,8 +360,16 @@ class DvsProblemBuilder final {
     std::map<const AstClass*, std::vector<AstVar*>> m_slots;  // Slots of each class seen
     // Export index of each variable in the layout of each class seen
     std::map<const AstClass*, std::map<const AstVar*, uint32_t>> m_layouts;
+    // Export index of each array in the array layout of each class seen (arrayLayout())
+    std::map<const AstClass*, std::map<const AstVar*, uint32_t>> m_arrayLayouts;
+    // Problem array of an import array, by slot path and variable (importArrayId())
+    std::map<std::pair<std::vector<uint32_t>, const AstVar*>, uint32_t> m_importArrayIds;
+    std::set<uint32_t> m_exportedArrays;  // Class part: the arrays it exports
     std::map<const AstVar*, int64_t> m_loopValues;  // Value of each foreach loop variable
-    std::map<const AstVar*, uint32_t> m_arrayIds;  // Problem array of a dynamic array read
+    std::map<ArrayKey, uint32_t> m_arrayIds;  // Problem array of a dynamic array read
+    // Of each nested array read, or its copy, by its variable (and path) and the members
+    // through which its dimensions are reached
+    std::map<std::pair<ArrayKey, DvsNestVias>, Nested> m_nesteds;
     // Key array of an associative array, by its first problem array (newKeyArray)
     std::map<uint32_t, uint32_t> m_keyIds;
     std::vector<uint32_t> m_arrayInfos;  // Element width and signedness of each array, by id
@@ -304,6 +379,12 @@ class DvsProblemBuilder final {
                                                      // 'foreach' over a dynamic array
     std::set<const AstVar*> m_slotLoopVars;  // Those of a 'foreach' over an array of handles
     std::vector<AstVar*> m_mirrors;  // Site part: the object's arrays of handles iterated
+    struct HiddenSlot final {  // A handle selected by a state index (hiddenSlot)
+        AstNodeExpr* exprp;  // The selection, foreach loop variables bound; owned
+        AstVar* varp;  // The member the part's method sets to the handle
+        AstVar* arrayp;  // The array of handles, whose rand_mode() is the slot's
+    };
+    std::vector<HiddenSlot> m_hiddenSlots;  // Class part: after the class's slots
     uint32_t m_levels = 0;  // Loop levels bound
     std::set<uint32_t> m_foreachArrays;  // Arrays of the 'foreach' over dynamic arrays around
     std::set<uint32_t> m_sizedArrays;  // Random arrays whose size() is constrained
@@ -330,6 +411,8 @@ class DvsProblemBuilder final {
     std::vector<DisableSoft> m_disables;  // In the order of the items
     size_t m_nDisables = 0;  // Those of the items added
     std::vector<std::pair<uint32_t, uint32_t>> m_befores;  // 'solve first before second'
+    // The variables and arrays (DVS_ARRAY_MEMBER) of the ends of 'solve before' edges
+    std::set<uint32_t> m_beforeEnds;
     // Members of unpacked structs that the constraints read of a random variable
     std::set<const AstMemberDType*> m_readMembers;
     bool m_failed = false;  // An unsupported construct was reported
@@ -397,8 +480,26 @@ class DvsProblemBuilder final {
             m_randc = true;
         }
         const RandomizeMode mode = {.asUQuad = varp->user1()};
-        if (mode.usesMode && !m_site.checkOnly) m_modeVars.push_back(varp);
+        if (mode.usesMode && !m_site.checkOnly) {
+            // addHold() keeps its problem variables, not the arrays of its members
+            if (hasMemberArrays(varp->dtypep())) {
+                unsupported(varp, "rand_mode() of an unpacked struct with a dynamic array,"
+                                  " queue or associative array member");
+            }
+            m_modeVars.push_back(varp);
+        }
         return pair.first->second;
+    }
+    // Whether a value of dtypep, of unpacked structs, has a member, at any depth, that is
+    // problem arrays (isMemberArray)
+    static bool hasMemberArrays(const AstNodeDType* dtypep) {
+        const AstStructDType* const structp = dvsUnpackedStructp(dtypep);
+        if (!structp) return false;
+        for (const AstMemberDType* memberp = structp->membersp(); memberp;
+             memberp = VN_AS(memberp->nextp(), MemberDType)) {
+            if (isMemberArray(memberp) || hasMemberArrays(memberp->subDTypep())) return true;
+        }
+        return false;
     }
     // The problem variables of arg, a value of dtypep whose members are in a random context
     // if rand (structMembers()): an argument and its variables per leaf, an element of an
@@ -422,6 +523,22 @@ class DvsProblemBuilder final {
                 Arg memberArg = arg;
                 memberArg.path.push_back({member.first, 0});
                 addVars(memberArg, member.first->subDTypep(), member.second, state, enums);
+            }
+            // Its rand members that are dynamic arrays, queues, associative or nested arrays:
+            // problem arrays of their own, solved with the variable (arrayId(), nested())
+            if (!rand) return;
+            for (const AstMemberDType* memberp = structp->membersp(); memberp;
+                 memberp = VN_AS(memberp->nextp(), MemberDType)) {
+                if (!memberp->rand().isRandomizable() || !isMemberArray(memberp)) continue;
+                Arg memberArg = arg;
+                memberArg.path.push_back({memberp, 0});
+                AstNodeExpr* const pathp = newPathp(arg.varp->fileline(), memberArg);
+                if (dvsNestedDims(memberp->subDTypep())) {
+                    nested(pathp);
+                } else {
+                    arrayId(pathp);
+                }
+                VL_DO_DANGLING(pathp->deleteTree(), pathp);
             }
             return;
         }
@@ -464,6 +581,11 @@ class DvsProblemBuilder final {
             }
         }
     }
+    // Whether memberp, a member of an unpacked struct, is a dynamic array, queue, associative
+    // or nested array: problem arrays, no problem variables
+    static bool isMemberArray(const AstMemberDType* memberp) {
+        return isDynArray(memberp->subDTypep()) || dvsNestedDims(memberp->subDTypep());
+    }
     // The members of structp, an unpacked struct, with problem variables, in order: in a
     // random context (rand), its rand members, but those of type real; and the members that
     // the constraints read. Each with whether its own members are in a random context.
@@ -472,6 +594,7 @@ class DvsProblemBuilder final {
         std::vector<std::pair<const AstMemberDType*, bool>> members;
         for (const AstMemberDType* memberp = structp->membersp(); memberp;
              memberp = VN_AS(memberp->nextp(), MemberDType)) {
+            if (isMemberArray(memberp)) continue;  // Problem arrays (addVars)
             const bool randMember = rand && memberp->rand().isRandomizable();
             const AstNodeDType* leafDTypep = memberp->subDTypep()->skipRefp();
             while (const AstUnpackArrayDType* const adtypep
@@ -541,6 +664,11 @@ class DvsProblemBuilder final {
         // Not stateValue(): that of varp is varp itself
         AstVarRef* const refp
             = new AstVarRef{flp, VN_AS(varp->user2p(), NodeModule), varp, VAccess::READ};
+        if (dvsNestedDims(varp->dtypep())) {
+            addNestedHold(varp, refp, on);
+            VL_DO_DANGLING(refp->deleteTree(), refp);
+            return;
+        }
         if (isDynArray(varp->dtypep())) {
             addArrayHold(varp, refp, on);
             VL_DO_DANGLING(refp->deleteTree(), refp);
@@ -565,7 +693,7 @@ class DvsProblemBuilder final {
     // associative array, keep the elements of a STATE copy of them, refp's value before the
     // call (and if its size is solved, its size)
     void addArrayHold(AstVar* varp, AstVarRef* refp, const Value& on) {
-        const uint32_t id = m_arrayIds.at(varp);
+        const uint32_t id = m_arrayIds.at({varp, {}});
         const uint32_t heldId = stateArrayId(refp);
         const size_t members = std::max<size_t>(1, arrayFields(refp).size());
         for (uint32_t i = 0; i < members; ++i) {
@@ -577,9 +705,44 @@ class DvsProblemBuilder final {
             m_constraintInfos.emplace_back();
             dvs_builder_foreach_end(m_builderp);
         }
-        if (!m_sizedArrays.count(id)) return;
+        // An array export's size may be random in an importer's part
+        if (!m_sizedArrays.count(id) && !m_exportedArrays.count(id)) return;
         const Value size{dvs_builder_expr_array_size(m_builderp, id), 32, true, false};
         const Value heldSize{dvs_builder_expr_array_size(m_builderp, heldId), 32, true, false};
+        const Value same = binary(DVS_BIN_EQ, size, heldSize, true);
+        dvs_builder_add_constraint(m_builderp, binary(DVS_BIN_OR, on, same, true).expr);
+        m_constraintInfos.emplace_back();
+        m_constraintInfos.emplace_back();
+    }
+    // While 'on' is off, the leaves of varp, a random nested array, keep those of a STATE copy
+    // of them, refp's value before the call (and if its outer size is solved, its outer size)
+    void addNestedHold(AstVar* varp, AstVarRef* refp, const Value& on) {
+        // Not invalidated by the copies added
+        std::vector<std::pair<const Nested*, DvsNestVias>> groups;
+        for (const auto& it : m_nesteds) {
+            const ArrayKey& key = it.first.first;
+            if (key.first == varp && key.second.empty() && !it.second.held) {
+                groups.emplace_back(&it.second, it.first.second);
+            }
+        }
+        for (const auto& group : groups) addNestedHold(*group.first, refp, on, group.second);
+    }
+    void addNestedHold(const Nested& group, AstVarRef* refp, const Value& on,
+                       const DvsNestVias& vias) {
+        const Nested& held = nested(refp, &group, vias);
+        for (size_t i = 0; i < group.leafIds.size(); ++i) {
+            dvs_builder_foreach_begin(m_builderp, group.leafIds[i], 0);
+            const Value same = binary(DVS_BIN_EQ, elemValue(group.leafIds[i], loopIndex(0)),
+                                      elemValue(held.leafIds[i], loopIndex(0)), true);
+            dvs_builder_add_constraint(m_builderp, binary(DVS_BIN_OR, on, same, true).expr);
+            m_constraintInfos.emplace_back();
+            m_constraintInfos.emplace_back();
+            dvs_builder_foreach_end(m_builderp);
+        }
+        if (group.outerId < 0 || !m_sizedArrays.count(group.outerId)) return;
+        const Value size{dvs_builder_expr_array_size(m_builderp, group.outerId), 32, true, false};
+        const Value heldSize{dvs_builder_expr_array_size(m_builderp, held.rowsId), 32, true,
+                             false};
         const Value same = binary(DVS_BIN_EQ, size, heldSize, true);
         dvs_builder_add_constraint(m_builderp, binary(DVS_BIN_OR, on, same, true).expr);
         m_constraintInfos.emplace_back();
@@ -623,54 +786,92 @@ class DvsProblemBuilder final {
                        false);
         if (!dvsAssocLeaves(dtypep)) return;
         Arg keysArg{arg.varp, arg.local};
+        keysArg.path = arg.path;
         keysArg.ordinals = true;
         m_args.push_back(keysArg);
     }
     // The key array of an associative array of first problem array firstId (newKeyArray)
     uint32_t keyArrayId(uint32_t firstId) const { return m_keyIds.at(firstId); }
     // Problem array of random dynamic array, queue or associative array varp
-    uint32_t randArrayId(AstVar* varp) {
-        const auto it = m_arrayIds.find(varp);
+    uint32_t randArrayId(AstVar* varp) { return randArrayId(Arg{varp, false}, varp->dtypep()); }
+    // Of varArg, its variable or a rand member of it (ArrayKey), of dtypep
+    uint32_t randArrayId(const Arg& varArg, const AstNodeDType* arrayDTypep) {
+        AstVar* const varp = varArg.varp;
+        const auto it = m_arrayIds.find({varp, varArg.path});
         if (it != m_arrayIds.end()) return it->second;
         // Of an associative array of leaves, a problem array of them (dvsAssocLeaves)
-        const bool leaves = dvsAssocLeaves(varp->dtypep());
+        const bool leaves = dvsAssocLeaves(arrayDTypep);
         const AstNodeDType* const elemDTypep
-            = leaves ? dvsAssocLeafDTypep(varp->dtypep())
-                     : varp->dtypep()->skipRefp()->subDTypep()->skipRefToEnump();
-        // Of unpacked structs: a problem array per rand member, in order, sized alike
-        std::vector<const AstMemberDType*> members = dvsStructFields(elemDTypep, true);
-        if (members.empty()) members.push_back(nullptr);
+            = leaves ? dvsAssocLeafDTypep(arrayDTypep)
+                     : arrayDTypep->skipRefp()->subDTypep()->skipRefToEnump();
+        // Of unpacked structs: a problem array per rand member (or element of one), in order,
+        // sized alike
+        std::vector<Field> fields = structFields(elemDTypep, true);
+        if (fields.empty()) fields.push_back({nullptr, -1});
         const uint32_t firstId = m_arrayInfos.size();
-        m_arrayIds.emplace(varp, firstId);
+        m_arrayIds.emplace(ArrayKey{varp, varArg.path}, firstId);
         if (m_ownVars) varp->user3(true);
-        Arg arg{varp, false};
+        Arg arg = varArg;
         arg.leaves = leaves;
-        for (const AstMemberDType* const memberp : members) {
-            const AstNodeDType* const dtypep
-                = memberp ? memberp->subDTypep()->skipRefToEnump() : elemDTypep;
+        for (const Field& field : fields) {
+            const AstNodeDType* const dtypep = field.memberp ? fieldDTypep(field) : elemDTypep;
             const uint32_t id = newArray(dtypep, true);
-            arg.memberp = memberp;
+            arg.memberp = field.memberp;
+            arg.elem = field.elem;
             m_args.push_back(arg);
             if (const AstEnumDType* const enump = VN_CAST(dtypep, EnumDType)) {
                 m_enumVars.push_back({elemValue(id, loopIndex(0)), enump, varp->fileline(), id});
             }
         }
-        newKeyArray(varp->dtypep(), firstId, arg);
+        arg.memberp = nullptr;
+        arg.elem = -1;
+        newKeyArray(arrayDTypep, firstId, arg);
+        // A member's rand_mode() is its variable's (randVarId)
         const RandomizeMode mode = {.asUQuad = varp->user1()};
-        if (mode.usesMode && !m_site.checkOnly) m_modeVars.push_back(varp);
+        if (mode.usesMode && !m_site.checkOnly && varArg.path.empty()) {
+            m_modeVars.push_back(varp);
+        }
         return firstId;
+    }
+    // The problem arrays of the elements of dtypep, unpacked structs, of their members
+    // dvsStructFields(dtypep, rand): one per member, or per element of a member of fixed-size
+    // unpacked arrays
+    static std::vector<Field> structFields(const AstNodeDType* dtypep, bool rand) {
+        std::vector<Field> fields;
+        for (const AstMemberDType* const memberp : dvsStructFields(dtypep, rand)) {
+            const AstNodeDType* const memberDTypep = memberp->subDTypep()->skipRefp();
+            if (!VN_IS(memberDTypep, UnpackArrayDType)) {
+                fields.push_back({memberp, -1});
+                continue;
+            }
+            uint32_t count = 1;
+            for (const AstNodeDType* subp = memberDTypep;
+                 const AstUnpackArrayDType* const adtypep = VN_CAST(subp, UnpackArrayDType);
+                 subp = adtypep->subDTypep()->skipRefp()) {
+                count *= adtypep->elementsConst();
+            }
+            for (uint32_t elem = 0; elem < count; ++elem) {
+                fields.push_back({memberp, static_cast<int32_t>(elem)});
+            }
+        }
+        return fields;
+    }
+    // Type of the elements of the problem array of field
+    static const AstNodeDType* fieldDTypep(const Field& field) {
+        if (field.elem < 0) return memberDTypep(field.memberp);
+        return innerElemDTypep(memberDTypep(field.memberp));
     }
     // Problem array of varp, a dynamic array or queue of class handles of this object: a slot
     // array, at its slot; in a site part, a mirror of the object's, at a slot of its own
     uint32_t slotArrayId(AstVar* varp) {
-        const auto it = m_arrayIds.find(varp);
+        const auto it = m_arrayIds.find({varp, {}});
         if (it != m_arrayIds.end()) return it->second;
         const uint32_t id = m_arrayInfos.size();
         m_arrayInfos.push_back(1);
         if (m_site.inlinePart) m_mirrors.push_back(varp);
         dvs_builder_add_slot_array(
             m_builderp, id, m_site.inlinePart ? m_mirrors.size() : slotIndex(m_site.classp, varp));
-        m_arrayIds.emplace(varp, id);
+        m_arrayIds.emplace(ArrayKey{varp, {}}, id);
         return id;
     }
     // In an import path, the word selecting an element of a slot array at indexp: a constant
@@ -692,6 +893,80 @@ class DvsProblemBuilder final {
         VL_DO_DANGLING(constp->deleteTree(), constp);
         return true;
     }
+    // Whether handlep, a class handle, is an element of an array of handles selected by an
+    // index that is neither a constant nor that of a 'foreach' over an array of handles
+    bool selectsByState(AstNodeExpr* handlep) {
+        while (true) {
+            AstNodeExpr* indexp;
+            AstCMethodHard* const atp = VN_CAST(handlep, CMethodHard);
+            if (AstArraySel* const selp = VN_CAST(handlep, ArraySel)) {
+                indexp = selp->bitp();
+                handlep = selp->fromp();
+            } else if (atp && atp->method() == VCMethod::ARRAY_AT) {
+                indexp = atp->pinsp();
+                handlep = atp->fromp();
+            } else {
+                return false;
+            }
+            const AstVarRef* const refp = VN_CAST(indexp, VarRef);
+            if (refp && m_slotLoopVars.count(refp->varp())) continue;
+            AstConst* const constp = newBoundConstp(indexp);
+            if (!constp) return true;
+            VL_DO_DANGLING(constp->deleteTree(), constp);
+        }
+    }
+    // Slot of the hidden slot of handlep, an element of an array of rand handles of this
+    // object selected by an index read before the call ('q[pick]', selectsByState): a member
+    // that the part's method sets to the handle before registering the part, null if an index
+    // is out of range; or -1 if not supported
+    int64_t hiddenSlot(AstNodeExpr* handlep) {
+        AstNodeExpr* rootp = handlep;
+        bool readsRand = false;
+        while (true) {
+            AstNodeExpr* indexp = nullptr;
+            AstCMethodHard* const atp = VN_CAST(rootp, CMethodHard);
+            if (AstArraySel* const selp = VN_CAST(rootp, ArraySel)) {
+                indexp = selp->bitp();
+                rootp = selp->fromp();
+            } else if (atp && atp->method() == VCMethod::ARRAY_AT) {
+                indexp = atp->pinsp();
+                rootp = atp->fromp();
+            } else {
+                break;
+            }
+            readsRand = readsRand || indexp->user1() || readsLoopIndex(indexp);
+        }
+        AstVarRef* const refp = VN_CAST(rootp, VarRef);
+        if (!refp) {
+            unsupported(handlep, "index of an array of class handles of another object that is"
+                                 " not a constant or a 'foreach' index");
+            return -1;
+        }
+        if (readsRand) {
+            unsupported(handlep, "index of an array of class handles that is not a constant, a"
+                                 " 'foreach' index, or a state value");
+            return -1;
+        }
+        if (!m_site.part || m_site.inlinePart) {
+            unsupported(handlep, "index of an array of class handles that is not a constant or"
+                                 " a 'foreach' index, in a randomize() with {...}");
+            return -1;
+        }
+        AstNodeExpr* const boundp = newBoundp(handlep);
+        const uint32_t first = slotCount(m_site.classp);
+        for (size_t i = 0; i < m_hiddenSlots.size(); ++i) {
+            if (m_hiddenSlots[i].exprp->sameTree(boundp)) {
+                VL_DO_DANGLING(boundp->deleteTree(), boundp);
+                return first + i;
+            }
+        }
+        const Arg arg = newTempp(boundp, "slot" + std::to_string(m_hiddenSlots.size()),
+                                 handlep->dtypep(), false);
+        m_hiddenSlots.push_back({boundp, arg.varp, refp->varp()});
+        return first + m_hiddenSlots.size() - 1;
+    }
+    // Number of slots of the part of the site: its class's, then the hidden ones
+    uint32_t siteSlotCount() { return slotCount(m_site.classp) + m_hiddenSlots.size(); }
     // Problem array of arrayp, a dynamic array or queue: a random variable of the site, or
     // any other value, copied into a local before the call
     uint32_t arrayId(AstNodeExpr* arrayp) {
@@ -699,13 +974,66 @@ class DvsProblemBuilder final {
         if (refp && refp->varp()->rand().isRandomizable() && dvsIsSlotArray(refp->dtypep())) {
             return slotArrayId(refp->varp());
         }
+        // Of another object, or in a site part of the object randomized
+        if (isImportArray(arrayp)) return importArrayId(arrayp);
         if (refp && refp->varp()->rand().isRandomizable()) return randArrayId(refp->varp());
         if (refp) {
-            const auto it = m_arrayIds.find(refp->varp());
+            const auto it = m_arrayIds.find({refp->varp(), {}});
             if (it != m_arrayIds.end()) return it->second;
         }
-        if (refp) m_arrayIds.emplace(refp->varp(), m_arrayInfos.size());
+        // A rand member of a random variable: registered with the variable (addVars), unless
+        // this is its registration
+        ArrayKey key;
+        if (memberArrayKey(arrayp, key)) {
+            randVarId(const_cast<AstVar*>(key.first));
+            const auto it = m_arrayIds.find(key);
+            if (it != m_arrayIds.end()) return it->second;
+            Arg arg{const_cast<AstVar*>(key.first), false};
+            arg.path = key.second;
+            return randArrayId(arg, arrayp->dtypep());
+        }
+        if (refp) m_arrayIds.emplace(ArrayKey{refp->varp(), {}}, m_arrayInfos.size());
         return stateArrayId(arrayp);
+    }
+    // If arrayp is a rand member of a random variable of this object, through rand members of
+    // unpacked structs and elements of fixed-size arrays of them at constant indices ('s.q',
+    // 'sa[1].q', a 'foreach' index bound; dvsRandPathBase()): its key in keyr. Else false, an
+    // index out of range reported.
+    bool memberArrayKey(AstNodeExpr* arrayp, ArrayKey& keyr) {
+        AstVarRef* const refp = dvsRandPathBase(arrayp);
+        if (!refp) return false;
+        keyr = {refp->varp(), {}};
+        for (AstNodeExpr* nodep = arrayp; nodep != refp;) {
+            if (AstStructSel* const selp = VN_CAST(nodep, StructSel)) {
+                keyr.second.insert(keyr.second.begin(), {selMemberp(selp), 0});
+                nodep = selp->fromp();
+                continue;
+            }
+            AstArraySel* const selp = VN_AS(nodep, ArraySel);
+            const uint64_t elements
+                = VN_AS(selp->fromp()->dtypep()->skipRefp(), UnpackArrayDType)->elementsConst();
+            AstConst* const indexp = newBoundConstp(selp->bitp());
+            const uint64_t index = indexp ? indexp->num().toUQuad() : elements;
+            if (indexp) VL_DO_DANGLING(indexp->deleteTree(), indexp);
+            if (index >= elements) {
+                unsupported(selp, "index of an array of unpacked structs, selecting a"
+                                  " dynamic array, queue or associative array member, that is"
+                                  " out of range or not a constant or a 'foreach' index");
+                return false;
+            }
+            keyr.second.insert(keyr.second.begin(), {nullptr, static_cast<uint32_t>(index)});
+            nodep = selp->fromp();
+        }
+        return true;
+    }
+    // Type of the array of key
+    static const AstNodeDType* keyDTypep(const ArrayKey& key) {
+        const AstNodeDType* dtypep = key.first->dtypep();
+        for (const Arg::Step& step : key.second) {
+            dtypep = step.memberp ? step.memberp->subDTypep()
+                                  : VN_AS(dtypep->skipRefp(), UnpackArrayDType)->subDTypep();
+        }
+        return dtypep;
     }
     // STATE problem arrays of a copy of arrayp, a dynamic array, queue or associative array,
     // made before the call; returns the first
@@ -716,29 +1044,29 @@ class DvsProblemBuilder final {
         Arg arg = m_args.back();
         m_args.pop_back();
         arg.leaves = dvsAssocLeaves(arrayp->dtypep());
-        std::vector<const AstNode*> members = arrayFields(arrayp);
-        if (members.empty()) members.push_back(nullptr);
-        for (const AstNode* const memberp : members) {
-            newArray(memberp ? memberDTypep(memberp) : elemDTypep(arrayp), false);
-            arg.memberp = memberp;
+        std::vector<Field> fields = arrayFields(arrayp);
+        if (fields.empty()) fields.push_back({nullptr, -1});
+        for (const Field& field : fields) {
+            newArray(field.memberp ? fieldDTypep(field) : elemDTypep(arrayp), false);
+            arg.memberp = field.memberp;
+            arg.elem = field.elem;
             m_args.push_back(arg);
         }
+        arg.memberp = nullptr;
+        arg.elem = -1;
         newKeyArray(arrayp->dtypep(), id, arg);
         return id;
     }
     // The members of the elements of arrayp, a dynamic array or queue, with a problem array
-    // each: of unpacked structs, dvsStructFields(); of class handles (not random), the
+    // each: of unpacked structs, structFields(); of class handles (not random), the
     // members of the elements its constraints read
-    std::vector<const AstNode*> arrayFields(AstNodeExpr* arrayp) {
+    std::vector<Field> arrayFields(AstNodeExpr* arrayp) {
         const AstVarRef* const refp = VN_CAST(arrayp, VarRef);
-        std::vector<const AstNode*> fields;
         if (!VN_IS(elemDTypep(arrayp), ClassRefDType)) {
-            for (const AstMemberDType* const memberp : dvsStructFields(
-                     elemDTypep(arrayp), refp && refp->varp()->rand().isRandomizable())) {
-                fields.push_back(memberp);
-            }
-            return fields;
+            return structFields(elemDTypep(arrayp), (refp && refp->varp()->rand().isRandomizable())
+                                                        || dvsRandPathBase(arrayp));
         }
+        std::vector<Field> fields;
         for (const DvsSite::Block& block : m_site.blocks) {
             for (AstNode* itemp = block.itemsp; itemp; itemp = itemp->nextp()) {
                 itemp->foreach([&](const AstMemberRef* selp) {
@@ -746,8 +1074,10 @@ class DvsProblemBuilder final {
                     const AstVarRef* const fromRefp
                         = atp ? VN_CAST(atp->fromp(), VarRef) : nullptr;
                     if (fromRefp && fromRefp->varp() == refp->varp()
-                        && std::find(fields.begin(), fields.end(), selp->varp()) == fields.end()) {
-                        fields.push_back(selp->varp());
+                        && std::find_if(fields.begin(), fields.end(), [&](const Field& field) {
+                               return field.memberp == selp->varp();
+                           }) == fields.end()) {
+                        fields.push_back({selp->varp(), -1});
                     }
                 });
             }
@@ -760,17 +1090,275 @@ class DvsProblemBuilder final {
             return varp->dtypep()->skipRefToEnump();
         return VN_AS(memberp, MemberDType)->subDTypep()->skipRefToEnump();
     }
+    // Index among fields of the member named name (and its element elem, or -1), or -1
+    static int64_t fieldIndex(const std::vector<Field>& fields, const AstNode* memberp,
+                              const std::string& name, int32_t elem) {
+        for (size_t i = 0; i < fields.size(); ++i) {
+            const bool same = memberp ? fields[i].memberp == memberp
+                                      : fields[i].memberp && fields[i].memberp->name() == name;
+            if (same && fields[i].elem == elem) return i;
+        }
+        return -1;
+    }
     // Problem array of selp, a member of the elements of a dynamic array or queue of unpacked
-    // structs or of class handles ('q[i].m'): a StructSel or a MemberRef
-    uint32_t fieldArrayId(AstNodeExpr* selp) {
+    // structs or of class handles ('q[i].m'): a StructSel or a MemberRef; of a member of
+    // fixed-size unpacked arrays, its element elem ('q[i].m[2]', fieldElem())
+    uint32_t fieldArrayId(AstNodeExpr* selp, int32_t elem = -1) {
         AstCMethodHard* const atp = VN_AS(selp->op1p(), CMethodHard);
-        const std::vector<const AstNode*> members = arrayFields(atp->fromp());
         const AstMemberRef* const memberSelp = VN_CAST(selp, MemberRef);
-        const auto it = std::find_if(members.begin(), members.end(), [&](const AstNode* memberp) {
-            return memberSelp ? memberp == memberSelp->varp() : memberp->name() == selp->name();
-        });
-        UASSERT_OBJ(it != members.end(), selp, "Not a member with a problem array");
-        return arrayId(atp->fromp()) + (it - members.begin());
+        const int64_t index
+            = fieldIndex(arrayFields(atp->fromp()), memberSelp ? memberSelp->varp() : nullptr,
+                         selp->name(), elem);
+        UASSERT_OBJ(index >= 0, selp, "Not a member with a problem array");
+        return arrayId(atp->fromp()) + index;
+    }
+    // If nodep is an element of a member of fixed-size unpacked arrays of the elements of a
+    // dynamic array, queue or associative array of unpacked structs ('q[i].m[2]'), at
+    // constant indices (a 'foreach' index bound): the member select, and in elemr its element
+    // in storage order (Field); else nullptr. An index out of range or not a constant is
+    // reported.
+    AstStructSel* fieldElem(AstNodeExpr* nodep, int32_t& elemr) {
+        std::vector<AstArraySel*> sels;  // Innermost first
+        while (AstArraySel* const selp = VN_CAST(nodep, ArraySel)) {
+            sels.push_back(selp);
+            nodep = selp->fromp();
+        }
+        AstStructSel* const memberSelp = VN_CAST(nodep, StructSel);
+        if (sels.empty() || !memberSelp) return nullptr;
+        const AstCMethodHard* const atp = VN_CAST(memberSelp->fromp(), CMethodHard);
+        if (!(atp && atp->method() == VCMethod::ARRAY_AT) && !assocPath(memberSelp->fromp())) {
+            return nullptr;
+        }
+        const AstNodeDType* dtypep = memberSelp->dtypep()->skipRefp();
+        uint64_t elem = 0;
+        for (size_t n = sels.size(); n--;) {
+            const AstUnpackArrayDType* const adtypep = VN_CAST(dtypep, UnpackArrayDType);
+            if (!adtypep) return nullptr;
+            const uint64_t elements = adtypep->elementsConst();
+            AstConst* const constp = newBoundConstp(sels[n]->bitp());
+            const uint64_t index = constp ? constp->num().toUQuad() : elements;
+            if (constp) VL_DO_DANGLING(constp->deleteTree(), constp);
+            if (index >= elements) {
+                unsupported(sels[n], "index of a member of fixed-size unpacked arrays of the"
+                                     " elements of a dynamic array, queue or associative array"
+                                     " that is out of range or not a constant or a 'foreach'"
+                                     " index");
+                elemr = 0;  // Not built (m_failed)
+                return memberSelp;
+            }
+            elem = elem * elements + index;
+            dtypep = adtypep->subDTypep()->skipRefp();
+        }
+        if (VN_IS(dtypep, UnpackArrayDType)) return nullptr;  // A row (V3SolverDvsCheck)
+        elemr = static_cast<int32_t>(elem);
+        return memberSelp;
+    }
+    // The problem arrays of arrayp, a nested array (Nested): a random variable of the site;
+    // or any other value, copied into a local before the call, or if heldp, a copy of it, of
+    // the members of heldp
+    Nested& nested(AstNodeExpr* arrayp, const Nested* heldp = nullptr,
+                   const DvsNestVias& vias = {}) {
+        AstVarRef* refp = VN_CAST(arrayp, VarRef);
+        // A rand member of a random variable, registered with it (addVars), unless this is
+        // its registration
+        ArrayKey key{refp ? refp->varp() : nullptr, {}};
+        if (!refp && !heldp && memberArrayKey(arrayp, key)) {
+            refp = dvsRandPathBase(arrayp);
+            randVarId(refp->varp());
+        }
+        const bool rand = refp && refp->varp()->rand().isRandomizable() && !heldp;
+        if (refp && !heldp) {
+            const auto it = m_nesteds.find({key, vias});
+            if (it != m_nesteds.end()) return it->second;
+        }
+        Arg arg{refp ? refp->varp() : nullptr, false};
+        arg.path = key.second;
+        if (!rand) {
+            arg = newTempp(arrayp, "nested" + std::to_string(m_arrayInfos.size()),
+                           arrayp->dtypep(), false);
+        } else if (m_ownVars) {
+            refp->varp()->user3(true);
+        }
+        arg.vias = vias;
+        // A variable is copied once
+        Nested& group = m_nesteds[{refp && !heldp ? key : ArrayKey{arg.varp, {}}, vias}];
+        group.arg = arg;
+        group.held = heldp;
+        const AstNodeDType* const leafDTypep = dvsNestedLeafDTypep(arrayp->dtypep(), vias);
+        if (heldp) {
+            group.members = heldp->members;
+        } else if (!vias.empty()) {
+            // Through members of unpacked structs that are not random: the members of the
+            // leaves that the constraints name, as the SMT back-end
+            group.members = namedLeafMembers(refp ? refp->varp() : nullptr, vias,
+                                             dvsStructFields(leafDTypep, rand));
+        } else {
+            group.members = dvsStructFields(leafDTypep, rand);
+        }
+        // Of unpacked structs, none of whose members the constraints name: a STATE array of
+        // one, for the shape
+        bool leavesRand = rand;
+        if (group.members.empty() && dvsUnpackedStructp(leafDTypep->skipRefp())) {
+            const std::vector<const AstMemberDType*> fields = dvsStructFields(leafDTypep, false);
+            if (!fields.empty()) group.members.push_back(fields[0]);
+            leavesRand = false;
+        }
+        if (group.members.empty()) group.members.push_back(nullptr);
+        group.rowsId = newArray(m_funcp->findUInt32DType(), false);
+        arg.nest = Arg::Nest::ROWS;
+        m_args.push_back(arg);
+        for (const AstMemberDType* const memberp : group.members) {
+            const AstNodeDType* const dtypep
+                = memberp ? memberp->subDTypep()->skipRefToEnump() : leafDTypep;
+            const uint32_t id = newArray(dtypep, leavesRand);
+            group.leafIds.push_back(id);
+            arg.nest = Arg::Nest::LEAVES;
+            arg.memberp = memberp;
+            m_args.push_back(arg);
+            const AstEnumDType* const enump = VN_CAST(dtypep, EnumDType);
+            if (leavesRand && enump) {
+                m_enumVars.push_back(
+                    {elemValue(id, loopIndex(0)), enump, refp->varp()->fileline(), id});
+            }
+        }
+        arg.memberp = nullptr;
+        for (uint32_t dim = 0; dim < dvsNestedDims(arrayp->dtypep(), vias); ++dim) {
+            group.indexIds.push_back(newArray(m_funcp->findIntDType(), false));
+            arg.nest = Arg::Nest::INDEX;
+            arg.dim = dim;
+            m_args.push_back(arg);
+        }
+        if (rand && key.second.empty()) {  // A member's rand_mode() is its variable's
+            const RandomizeMode mode = {.asUQuad = refp->varp()->user1()};
+            if (mode.usesMode && !m_site.checkOnly) m_modeVars.push_back(refp->varp());
+        }
+        return group;
+    }
+    // Of fields, the members of the leaves of a nested array of varp through vias (or of any
+    // value, if varp is nullptr) that the constraints of the site read, in order
+    std::vector<const AstMemberDType*>
+    namedLeafMembers(const AstVar* varp, const DvsNestVias& vias,
+                     const std::vector<const AstMemberDType*>& fields) {
+        std::set<std::string> names;
+        for (const DvsSite::Block& block : m_site.blocks) {
+            if (!block.itemsp) continue;
+            block.itemsp->foreachAndNext([&](AstStructSel* selp) {
+                DvsNestVias selVias;
+                std::vector<AstNodeExpr*> indices;
+                AstNodeExpr* const basep = dvsNestedPath(selp->fromp(), &indices, &selVias);
+                const AstVarRef* const refp = VN_CAST(basep, VarRef);
+                if (!basep || selVias != vias
+                    || indices.size() != dvsNestedDims(basep->dtypep(), vias))
+                    return;
+                if (varp && (!refp || refp->varp() != varp)) return;
+                names.insert(selp->name());
+            });
+        }
+        std::vector<const AstMemberDType*> members;
+        for (const AstMemberDType* const memberp : fields) {
+            if (names.count(memberp->name())) members.push_back(memberp);
+        }
+        return members;
+    }
+    // The problem array of the outer size of group, a random nested array whose size() is
+    // constrained, made on first use
+    uint32_t nestedOuterId(Nested& group) {
+        if (group.outerId < 0) {
+            group.outerId = newArray(m_funcp->findBitDType(), true);
+            Arg arg = group.arg;
+            arg.nest = Arg::Nest::OUTER;
+            m_args.push_back(arg);
+        }
+        return group.outerId;
+    }
+    // Whether nodep is a leaf of a nested array, or a member of one of unpacked structs
+    static bool isNestedLeaf(AstNodeExpr* nodep) {
+        AstStructSel* const memberSelp = VN_CAST(nodep, StructSel);
+        std::vector<AstNodeExpr*> indices;
+        DvsNestVias vias;
+        AstNodeExpr* const basep
+            = dvsNestedPath(memberSelp ? memberSelp->fromp() : nodep, &indices, &vias);
+        return basep && indices.size() == dvsNestedDims(basep->dtypep(), vias);
+    }
+    // The problem array of nodep, a leaf of a nested array or a member of one (isNestedLeaf)
+    uint32_t nestedLeafId(AstNodeExpr* nodep) {
+        AstStructSel* const memberSelp = VN_CAST(nodep, StructSel);
+        DvsNestVias vias;
+        AstNodeExpr* const basep
+            = dvsNestedPath(memberSelp ? memberSelp->fromp() : nodep, nullptr, &vias);
+        const Nested& group = nested(basep, nullptr, vias);
+        if (!memberSelp) return group.leafIds[0];
+        const auto it = std::find_if(
+            group.members.begin(), group.members.end(),
+            [&](const AstMemberDType* mp) { return mp && mp->name() == memberSelp->name(); });
+        UASSERT_OBJ(it != group.members.end(), nodep, "Not a member with a problem array");
+        return group.leafIds[it - group.members.begin()];
+    }
+    // nodep, a leaf of a nested array or a member of one (isNestedLeaf). At the indices of a
+    // 'foreach' over all its dimensions, the leaf of the loop; else the leaf at the indices,
+    // 0 if none (IEEE 1800-2023 7.4.6): an OR over the leaves of each one's value if its
+    // indices are those
+    Value nestedElem(AstNodeExpr* nodep) {
+        AstStructSel* const memberSelp = VN_CAST(nodep, StructSel);
+        std::vector<AstNodeExpr*> indices;
+        DvsNestVias vias;
+        AstNodeExpr* const basep
+            = dvsNestedPath(memberSelp ? memberSelp->fromp() : nodep, &indices, &vias);
+        const Nested& group = nested(basep, nullptr, vias);
+        const uint32_t id = nestedLeafId(nodep);
+        // The loop variables, in order: a fixed-size dimension's index is a select of one
+        int64_t level = -1;
+        for (size_t dim = 0; dim < indices.size(); ++dim) {
+            const AstNodeExpr* indexp = indices[dim];
+            const AstSel* const selp = VN_CAST(indexp, Sel);
+            if (selp && VN_IS(selp->lsbp(), Const) && VN_AS(selp->lsbp(), Const)->isZero()) {
+                indexp = selp->fromp();
+            }
+            const AstVarRef* const refp = VN_CAST(indexp, VarRef);
+            const auto it = refp ? m_loopKeys.find(refp->varp()) : m_loopKeys.end();
+            if (it == m_loopKeys.end() || it->second != group.indexIds[dim]
+                || (dim && level != m_loopLevels.at(refp->varp()))) {
+                level = -1;
+                break;
+            }
+            level = m_loopLevels.at(refp->varp());
+        }
+        if (level >= 0) return elemValue(id, loopIndex(level));
+        std::vector<Value> keys;
+        for (AstNodeExpr* const indexp : indices) {
+            // Of a fixed-size dimension, a storage index, unsigned at any width
+            const Value key = expr(indexp);
+            keys.push_back(VN_IS(indexp->backp(), ArraySel) ? asUnsigned(key) : key);
+        }
+        const uint32_t reduceLevel = m_levels++;
+        Value match = logNot(falseValue());
+        for (size_t dim = 0; dim < keys.size(); ++dim) {
+            match = binary(
+                DVS_BIN_AND, match,
+                indexMatch(elemValue(group.indexIds[dim], loopIndex(reduceLevel)), keys[dim]),
+                true);
+        }
+        const Value item = elemValue(id, loopIndex(reduceLevel));
+        const dvs_expr_t bodyExpr = dvs_builder_expr_ite(
+            m_builderp, match.expr, item.expr, constant(0, item.width, item.isSigned).expr);
+        --m_levels;
+        return {dvs_builder_expr_reduce(m_builderp, DVS_BIN_BOR, id, reduceLevel, bodyExpr),
+                item.width, item.isSigned, false};
+    }
+    // Whether index, a leaf's index in a dimension of a nested array (an int, not negative),
+    // is key, an index read of any width: compared as unsigned at 32 bits or more, the key
+    // extended by its signedness, so a negative key is none
+    Value indexMatch(Value index, Value key) {
+        if (key.width < 32) {
+            key = {dvs_builder_expr_extend(m_builderp, key.expr, key.width, 32, key.isSigned), 32,
+                   key.isSigned, false};
+        }
+        index = asUnsigned(index);
+        if (key.width > 32) {
+            index = {dvs_builder_expr_extend(m_builderp, index.expr, 32, key.width, 0), key.width,
+                     false, false};
+        }
+        return binary(DVS_BIN_EQ, index, asUnsigned(key), true);
     }
     Value loopIndex(uint32_t level) {
         return {dvs_builder_expr_loop_index(m_builderp, level), 32, true, false};
@@ -838,19 +1426,36 @@ class DvsProblemBuilder final {
         }
         return pair.first->second;
     }
-    // First problem variable of the import of nodep: a random variable of an object reached
-    // through a slot path (dvsIsSlotPath), or in a site part, one of the object randomized
-    // through a slot path (dvsIsSlotPath), or in a site part, one of the object randomized; or
-    // -1 if the path selects an element of an array of handles out of range
-    int64_t importVarId(AstNodeExpr* nodep) {
-        AstMemberRef* const selp = VN_CAST(nodep, MemberRef);
-        AstVar* const varp = selp ? selp->varp() : VN_AS(nodep, VarRef)->varp();
-        std::vector<uint32_t> path;
-        for (AstNodeExpr* fromp = selp ? selp->fromp() : nullptr; fromp;) {
+    // Export index of each array in the array layout of classp: the arrays that the part of
+    // classp exports (DvsSite::arrayExportsp), the base class's first, then the class's own in
+    // declaration order, so the layout of a class is a prefix of that of a class derived
+    // from it
+    const std::map<const AstVar*, uint32_t>& arrayLayout(AstClass* classp) {
+        const auto pair = m_arrayLayouts.emplace(classp, std::map<const AstVar*, uint32_t>{});
+        if (pair.second && m_site.arrayExportsp) {
+            uint32_t index = 0;
+            classp->foreachMember([&](AstClass*, AstVar* varp) {
+                if (m_site.arrayExportsp->count(varp)) pair.first->second.emplace(varp, index++);
+            });
+        }
+        return pair.first->second;
+    }
+    // The slot path of the object of fromp, a slot path of this object (dvsIsSlotPath), or
+    // nullptr for this object; in a site part, from the object randomized (slot 0). False if
+    // it selects an element of an array of handles out of range, or is not supported
+    bool slotPath(AstNodeExpr* fromp, std::vector<uint32_t>& path) {
+        while (fromp) {
+            // An element selected by a state index: the whole prefix is a hidden slot
+            if (selectsByState(fromp)) {
+                const int64_t slot = hiddenSlot(fromp);
+                if (slot < 0) return false;
+                path.insert(path.begin(), slot);
+                break;
+            }
             // An element of a slot array: the word selecting it follows the array's slot
             if (AstCMethodHard* const atp = VN_CAST(fromp, CMethodHard)) {
                 uint32_t word = 0;
-                if (!slotSelector(atp->pinsp(), word)) return -1;
+                if (!slotSelector(atp->pinsp(), word)) return false;
                 path.insert(path.begin(), word);
                 fromp = atp->fromp();
             }
@@ -865,11 +1470,11 @@ class DvsProblemBuilder final {
                 if (!indexp) {
                     unsupported(arraySelp, "index of an array of class handles that is not a"
                                            " constant or a 'foreach' index");
-                    return -1;
+                    return false;
                 }
                 const uint64_t index = indexp->num().toUQuad();
                 VL_DO_DANGLING(indexp->deleteTree(), indexp);
-                if (index >= elements) return -1;
+                if (index >= elements) return false;
                 element += index * stride;
                 stride *= elements;
                 fromp = arraySelp->fromp();
@@ -886,6 +1491,16 @@ class DvsProblemBuilder final {
             }
         }
         if (m_site.inlinePart) path.insert(path.begin(), 0);
+        return true;
+    }
+    // First problem variable of the import of nodep: a random variable of an object reached
+    // through a slot path (dvsIsSlotPath), or in a site part, one of the object randomized; or
+    // -1 if the path selects an element of an array of handles out of range
+    int64_t importVarId(AstNodeExpr* nodep) {
+        AstMemberRef* const selp = VN_CAST(nodep, MemberRef);
+        AstVar* const varp = selp ? selp->varp() : VN_AS(nodep, VarRef)->varp();
+        std::vector<uint32_t> path;
+        if (!slotPath(selp ? selp->fromp() : nullptr, path)) return -1;
         const auto pair = m_importIds.emplace(std::make_pair(path, varp), m_varInfos.size());
         if (!pair.second) return pair.first->second;
         const uint32_t exportIndex
@@ -905,6 +1520,55 @@ class DvsProblemBuilder final {
                                    exportIndex + id - firstId);
         }
         return pair.first->second;
+    }
+    // Whether arrayp is an import array: a random dynamic array or queue of an object reached
+    // through a slot path ('s.q'), or in a site part, one of the object randomized
+    bool isImportArray(const AstNodeExpr* arrayp) const {
+        if (!m_site.part) return false;
+        const AstMemberRef* const selp = VN_CAST(arrayp, MemberRef);
+        const AstVarRef* const refp = VN_CAST(arrayp, VarRef);
+        const AstVar* const varp = selp ? selp->varp() : refp ? refp->varp() : nullptr;
+        if (!varp || !varp->rand().isRandomizable() || dvsIsSlotArray(varp->dtypep())) {
+            return false;
+        }
+        return selp ? dvsIsSlotPath(selp->fromp())
+                    : m_site.inlinePart && isDynArray(varp->dtypep());
+    }
+    // Problem array of the import of arrayp (isImportArray): array export k of the part of
+    // the object at the end of its slot path, k its index in the array layout of the declared
+    // class of the last handle (arrayLayout). It is passed no argument (DVS_INFO_IMPORT).
+    uint32_t importArrayId(AstNodeExpr* arrayp) {
+        AstMemberRef* const selp = VN_CAST(arrayp, MemberRef);
+        AstVar* const varp = selp ? selp->varp() : VN_AS(arrayp, VarRef)->varp();
+        std::vector<uint32_t> path;
+        const bool inRange = slotPath(selp ? selp->fromp() : nullptr, path);
+        const auto it = m_importArrayIds.find(std::make_pair(path, varp));
+        if (inRange && it != m_importArrayIds.end()) return it->second;
+        // A placeholder if not supported: the problem is not built
+        const uint32_t id = newArray(elemDTypep(arrayp), true);
+        m_arrayInfos[id] |= DVS_INFO_IMPORT;
+        if (!inRange) {
+            unsupported(arrayp, "dynamic array or queue of an object in an array of class"
+                                " handles at an index out of range");
+            return id;
+        }
+#ifdef DVS_HAS_ARRAY_IMPORTS
+        const std::map<const AstVar*, uint32_t>& layout
+            = arrayLayout(selp ? dvsHandleClassp(selp->fromp()->dtypep()) : m_site.classp);
+        const auto exportIt = layout.find(varp);
+        if (exportIt == layout.end()) {
+            // V3SolverDvs exports those another object's constraints read before lowering
+            unsupported(arrayp, "dynamic array or queue of another object read where it is not"
+                                " exported, in a constraint");
+            return id;
+        }
+        m_importArrayIds.emplace(std::make_pair(path, varp), id);
+        dvs_builder_add_array_import(m_builderp, id, path.size(), path.data(), exportIt->second);
+#else
+        unsupported(arrayp, "dynamic array or queue of another object in a constraint (dv-solve"
+                            " without array imports)");
+#endif
+        return id;
     }
     // Problem variable of nodep, a random variable or an element of a random array, or -1 if
     // an index is out of range
@@ -977,15 +1641,45 @@ class DvsProblemBuilder final {
     // The argument of the call for arg: a member of the elements of an array of structs is
     // passed as a view of the array (vlDvsField) that reads and writes it
     static AstNodeExpr* newArgp(FileLine* flp, const Arg& arg) {
-        AstNodeExpr* refp = newArgRefp(flp, arg, VAccess::READWRITE);
         // A member of unpacked structs, as its own argument
-        for (const Arg::Step& step : arg.path) {
-            if (step.memberp) {
-                refp = new AstStructSel{flp, refp, step.memberp->name()};
-                refp->dtypep(step.memberp->subDTypep());
-            } else {
-                refp = new AstArraySel{flp, refp, static_cast<int>(step.index)};
+        AstNodeExpr* refp = newPathp(flp, arg, VAccess::READWRITE);
+        // A nested array through members of unpacked structs: a view with their accessors
+        if (arg.nest != Arg::Nest::NONE && !arg.vias.empty()) {
+            const std::vector<const AstNodeDType*> elems
+                = dvsNestedElemDTypes(arg.varp->dtypep(), arg.vias);
+            AstCExpr* const viap = new AstCExpr{flp, "vlDvsNestVia("};
+            viap->add(refp);
+            for (size_t dim = 0; dim < arg.vias.size(); ++dim) {
+                const AstMemberDType* const memberp = arg.vias[dim];
+                if (!memberp) {
+                    viap->add(", VlDvsNoVia{}");
+                    continue;
+                }
+                AstCExpr* const elemp = new AstCExpr{flp, AstCExpr::Pure{}, "vlElem"};
+                elemp->dtypep(const_cast<AstNodeDType*>(elems[dim]));
+                AstStructSel* const selp = new AstStructSel{flp, elemp, memberp->name()};
+                selp->dtypep(memberp->subDTypep());
+                viap->add(", [](auto& vlElem) -> auto& { return ");
+                viap->add(selp);
+                viap->add("; }");
             }
+            viap->add(")");
+            refp = viap;
+        }
+        if (arg.nest != Arg::Nest::NONE && arg.nest != Arg::Nest::LEAVES) {
+            std::string view = "vlDvsNestIndex<" + std::to_string(arg.dim) + ">(";
+            if (arg.nest == Arg::Nest::ROWS) view = "vlDvsNestRows(";
+            if (arg.nest == Arg::Nest::OUTER) view = "vlDvsNestOuter(";
+            AstCExpr* const cexprp = new AstCExpr{flp, view};
+            cexprp->add(refp);
+            cexprp->add(")");
+            return cexprp;
+        }
+        if (arg.nest == Arg::Nest::LEAVES && !arg.memberp) {
+            AstCExpr* const cexprp = new AstCExpr{flp, "vlDvsNested("};
+            cexprp->add(refp);
+            cexprp->add(", [](auto& vlElem) -> auto& { return vlElem; })");
+            return cexprp;
         }
         if (arg.ordinals) {
             AstCExpr* const cexprp = new AstCExpr{flp, "vlDvsOrdinals("};
@@ -1002,9 +1696,11 @@ class DvsProblemBuilder final {
         if (!arg.memberp) return refp;
         // A StructSel, which V3Name renames with the member, or a MemberRef
         AstCExpr* const elemp = new AstCExpr{flp, AstCExpr::Pure{}, "vlElem"};
-        elemp->dtypep(arg.leaves
-                          ? const_cast<AstNodeDType*>(dvsAssocLeafDTypep(arg.varp->dtypep()))
-                          : arg.varp->dtypep()->skipRefp()->subDTypep());
+        const bool nest = arg.nest == Arg::Nest::LEAVES;
+        const AstNodeDType* elemDTypep = arg.varp->dtypep()->skipRefp()->subDTypep();
+        if (arg.leaves) elemDTypep = dvsAssocLeafDTypep(arg.varp->dtypep());
+        if (nest) elemDTypep = dvsNestedLeafDTypep(arg.varp->dtypep(), arg.vias);
+        elemp->dtypep(const_cast<AstNodeDType*>(elemDTypep));
         AstNodeExpr* selp;
         if (AstVar* const memberVarp = const_cast<AstVar*>(VN_CAST(arg.memberp, Var))) {
             selp = new AstMemberRef{flp, elemp, memberVarp};
@@ -1012,12 +1708,44 @@ class DvsProblemBuilder final {
             selp = new AstStructSel{flp, elemp, arg.memberp->name()};
         }
         selp->dtypep(memberDTypep(arg.memberp));
-        AstCExpr* const cexprp = new AstCExpr{flp, arg.leaves ? "vlDvsLeaves(" : "vlDvsField("};
+        if (arg.elem >= 0) {
+            // An element of a member of fixed-size unpacked arrays: its index in each
+            // dimension, outermost first, of its storage index
+            std::vector<const AstUnpackArrayDType*> dims;
+            for (const AstNodeDType* dtypep = selp->dtypep()->skipRefp();
+                 const AstUnpackArrayDType* const adtypep = VN_CAST(dtypep, UnpackArrayDType);
+                 dtypep = adtypep->subDTypep()->skipRefp()) {
+                dims.push_back(adtypep);
+            }
+            std::vector<int> indices(dims.size());
+            int elem = arg.elem;
+            for (size_t n = dims.size(); n--;) {
+                indices[n] = elem % dims[n]->elementsConst();
+                elem /= dims[n]->elementsConst();
+            }
+            for (const int index : indices) selp = new AstArraySel{flp, selp, index};
+        }
+        AstCExpr* const cexprp = new AstCExpr{flp, arg.leaves ? "vlDvsLeaves("
+                                                   : nest     ? "vlDvsNested("
+                                                              : "vlDvsField("};
         cexprp->add(refp);
         cexprp->add(", [](auto& vlElem) -> auto& { return ");
         cexprp->add(selp);
         cexprp->add("; })");
         return cexprp;
+    }
+    // The value arg's variable and path select: the variable, or a member of unpacked structs
+    static AstNodeExpr* newPathp(FileLine* flp, const Arg& arg, VAccess access = VAccess::READ) {
+        AstNodeExpr* refp = newArgRefp(flp, arg, access);
+        for (const Arg::Step& step : arg.path) {
+            if (step.memberp) {
+                refp = new AstStructSel{flp, refp, step.memberp->name()};
+                refp->dtypep(step.memberp->subDTypep());
+            } else {
+                refp = new AstArraySel{flp, refp, static_cast<int>(step.index)};
+            }
+        }
+        return refp;
     }
     static AstVarRef* newArgRefp(FileLine* flp, const Arg& arg, VAccess access) {
         if (arg.local) return new AstVarRef{flp, arg.varp, access};
@@ -1441,7 +2169,7 @@ class DvsProblemBuilder final {
     // the array, the element of the loop; else the element with the keys, 0 if none (IEEE
     // 1800-2023 7.8.6): an OR over the elements of each one's value if its key is the key,
     // the key read before the call (its ordinal, if dvsAssocOrdinalKeys)
-    Value assocElem(AstNodeExpr* nodep) {
+    Value assocElem(AstNodeExpr* nodep, int32_t elem = -1) {
         AstStructSel* const memberSelp = VN_CAST(nodep, StructSel);
         std::vector<AstNodeExpr*> keys;  // Keys and indices, the array's first
         AstNodeExpr* arrayp = memberSelp ? memberSelp->fromp() : nodep;
@@ -1460,12 +2188,11 @@ class DvsProblemBuilder final {
         const uint32_t keyId = keyArrayId(firstId);
         uint32_t id = firstId;
         if (memberSelp) {
-            const std::vector<const AstNode*> members = arrayFields(arrayp);
-            const auto it = std::find_if(members.begin(), members.end(), [&](const AstNode* mp) {
-                return mp->name() == memberSelp->name();
-            });
-            UASSERT_OBJ(it != members.end(), nodep, "Not a member with a problem array");
-            id += it - members.begin();
+            // Of a member of fixed-size unpacked arrays, its element elem (fieldElem())
+            const int64_t index
+                = fieldIndex(arrayFields(arrayp), nullptr, memberSelp->name(), elem);
+            UASSERT_OBJ(index >= 0, nodep, "Not a member with a problem array");
+            id += index;
         }
         // The key of a 'foreach' over the array: the element of the loop
         const AstVarRef* const keyRefp = keys.size() == 1 ? VN_CAST(keys[0], VarRef) : nullptr;
@@ -1555,7 +2282,16 @@ class DvsProblemBuilder final {
             VL_DO_DANGLING(boundp->deleteTree(), boundp);
             return value;
         }
-        if (AstCMethodHard* const atp = dvsSlotNullComparep(nodep)) {
+        AstCMethodHard* const nullAtp = dvsSlotNullComparep(nodep);
+        if (nullAtp && selectsByState(nullAtp) && !nullAtp->pinsp()->user1()
+            && !readsLoopIndex(nullAtp->pinsp())) {
+            // An element selected by a state index (a hidden slot): read before the call
+            AstNodeExpr* const boundp = newBoundp(nodep);
+            const Value value = stateValue(boundp);
+            VL_DO_DANGLING(boundp->deleteTree(), boundp);
+            return value;
+        }
+        if (AstCMethodHard* const atp = nullAtp) {
             // Whether a handle is null is known when the parts are assembled, so is a guard
             uint32_t word;
             slotSelector(atp->pinsp(), word);
@@ -1580,7 +2316,17 @@ class DvsProblemBuilder final {
             UASSERT_OBJ(nodep->width() == 32, nodep, "Loop variable not an int");
             return loopIndex(it->second);
         }
-        case VNType::ArraySel: return assocPath(nodep) ? assocElem(nodep) : readValue(nodep);
+        case VNType::ArraySel: {
+            if (isNestedLeaf(nodep)) return nestedElem(nodep);
+            // An element of a member of the elements of an array of unpacked structs
+            int32_t elem = -1;
+            if (AstStructSel* const memberSelp = fieldElem(nodep, elem)) {
+                if (assocPath(memberSelp)) return assocElem(memberSelp, elem);
+                AstCMethodHard* const atp = VN_AS(memberSelp->fromp(), CMethodHard);
+                return elemValue(fieldArrayId(memberSelp, elem), expr(atp->pinsp()));
+            }
+            return assocPath(nodep) ? assocElem(nodep) : readValue(nodep);
+        }
         case VNType::MemberRef: {
             // A member of an element of an array of class handles that is not random, at an
             // index; else an import
@@ -1594,6 +2340,7 @@ class DvsProblemBuilder final {
         case VNType::AssocSel: return assocElem(nodep);
         case VNType::StructSel: {
             // A member of the elements of a dynamic array or queue; else of a random variable
+            if (isNestedLeaf(nodep)) return nestedElem(nodep);
             if (assocPath(nodep)) return assocElem(nodep);
             AstCMethodHard* const atp = VN_CAST(VN_AS(nodep, StructSel)->fromp(), CMethodHard);
             if (!atp) return readValue(nodep);
@@ -1602,14 +2349,35 @@ class DvsProblemBuilder final {
         case VNType::CMethodHard: {
             AstCMethodHard* const callp = VN_AS(nodep, CMethodHard);
             if (callp->method() == VCMethod::ARRAY_AT) {
+                if (isNestedLeaf(nodep)) return nestedElem(nodep);
                 const uint32_t id = arrayId(callp->fromp());
                 return elemValue(id, expr(callp->pinsp()));
+            }
+            std::vector<AstNodeExpr*> indices;
+            DvsNestVias vias;
+            AstNodeExpr* const rowsOfp = callp->method() == VCMethod::DYN_SIZE
+                                             ? dvsNestedPath(callp->fromp(), &indices, &vias)
+                                             : nullptr;
+            if (rowsOfp) {
+                // The size of a row of a nested array, a state value (V3SolverDvs, as the SMT
+                // back-end)
+                return elemValue(nested(rowsOfp, nullptr, vias).rowsId, expr(indices[0]));
+            }
+            if (callp->method() == VCMethod::DYN_SIZE && dvsNestedDims(callp->fromp()->dtypep())) {
+                Nested& group = nested(callp->fromp());
+                // Outside a 'foreach' over it, a constraint on its outer size
+                if (!m_foreachArrays.count(group.rowsId) && callp->fromp()->user1()) {
+                    const uint32_t id = nestedOuterId(group);
+                    m_sizedArrays.insert(id);
+                    return {dvs_builder_expr_array_size(m_builderp, id), 32, true, false};
+                }
+                return {dvs_builder_expr_array_size(m_builderp, group.rowsId), 32, true, false};
             }
             if (callp->method() == VCMethod::DYN_SIZE) {
                 const uint32_t id = arrayId(callp->fromp());
                 // Outside a 'foreach' over the array, a constraint on its size
                 if (!m_foreachArrays.count(id) && callp->fromp()->user1()) {
-                    if (m_site.inlinePart) {
+                    if (m_site.inlinePart && dvsIsSlotArray(callp->fromp()->dtypep())) {
                         unsupported(callp, "size of an array of class handles in randomize()"
                                            " with {...}");
                     }
@@ -2232,7 +3000,9 @@ class DvsProblemBuilder final {
                 VL_RESTORER(m_soft);
                 m_soft = m_soft || foreachp->isSoft();
                 AstForeachHeader* const headerp = foreachp->headerp();
-                if (isDynArray(headerp->fromp()->dtypep())) {
+                if (dvsNestedDims(headerp->fromp()->dtypep()) || dvsNestedRowsForeach(foreachp)) {
+                    addNestedForeach(foreachp, guards);
+                } else if (isDynArray(headerp->fromp()->dtypep())) {
                     addDynForeach(foreachp, guards);
                 } else {
                     addForeach(foreachp, headerp->fromp()->dtypep(), headerp->elementsp(), guards);
@@ -2268,6 +3038,10 @@ class DvsProblemBuilder final {
                     }
                 }
             } else {
+#ifdef DVS_HAS_SOLVE_BEFORE
+                addBefore(VN_AS(itemp, ConstraintBefore));
+                continue;
+#endif
                 AstConstraintBefore* const beforep = VN_AS(itemp, ConstraintBefore);
                 // Each with whether it is a member of a packed value
                 std::vector<std::pair<uint32_t, bool>> rhsIds;
@@ -2341,6 +3115,39 @@ class DvsProblemBuilder final {
         if (outer) m_foreachArrays.erase(id);
         --m_levels;
     }
+    // Items of nodep, a 'foreach' over a nested array (Nested): over its outer dimension, a
+    // dv-solve foreach over its rows, the loop variable the loop index; over all of them, one
+    // over its leaves, each loop variable the leaf's index in its dimension
+    void addNestedForeach(AstConstraintForeach* nodep, const std::vector<Value>& guards) {
+        AstForeachHeader* const headerp = nodep->headerp();
+        // Over a dynamic array whose elements' members are the next dimension: of the first
+        // nested array the body reads through them
+        DvsNestVias vias;
+        if (AstNodeExpr* const readp = dvsNestedRowsForeach(nodep)) {
+            dvsNestedPath(readp, nullptr, &vias);
+        }
+        const Nested& group = nested(headerp->fromp(), nullptr, vias);
+        std::vector<AstVar*> varps;
+        for (AstNode* elemp = headerp->elementsp(); elemp; elemp = elemp->nextp()) {
+            varps.push_back(VN_AS(elemp, Var));
+        }
+        const uint32_t level = m_levels++;
+        const bool outer = m_foreachArrays.insert(group.rowsId).second;
+        for (size_t dim = 0; dim < varps.size(); ++dim) {
+            m_loopLevels[varps[dim]] = level;
+            if (varps.size() > 1) m_loopKeys[varps[dim]] = group.indexIds[dim];
+        }
+        dvs_builder_foreach_begin(m_builderp, varps.size() > 1 ? group.leafIds[0] : group.rowsId,
+                                  level);
+        addItems(nodep->bodyp(), guards);
+        dvs_builder_foreach_end(m_builderp);
+        for (AstVar* const varp : varps) {
+            m_loopLevels.erase(varp);
+            m_loopKeys.erase(varp);
+        }
+        if (outer) m_foreachArrays.erase(group.rowsId);
+        --m_levels;
+    }
     // The enable of a constraint block: its constraint_mode() bit
     Value enable(const DvsSite::Block& block) {
         FileLine* const flp = block.itemsp->fileline();
@@ -2360,6 +3167,17 @@ class DvsProblemBuilder final {
     std::vector<uint32_t> beforeIds(AstNodeExpr* exprp) {
         // A member of a packed value: the value
         while (AstSel* const selp = VN_CAST(exprp, Sel)) exprp = selp->fromp();
+        if (dvsNestedDims(exprp->dtypep())) {
+            // Of a nested array: its leaves
+            std::vector<uint32_t> ids;
+            for (const uint32_t id : nested(exprp).leafIds) ids.push_back(DVS_ARRAY_MEMBER(id));
+            return ids;
+        }
+        if (isNestedLeaf(exprp)) {
+            // A leaf of a nested array (of a member of them): all of them, as their order in
+            // the leaves is not known before the call
+            return {DVS_ARRAY_MEMBER(nestedLeafId(exprp))};
+        }
         if (isDynArray(exprp->dtypep())) {
             // Of unpacked structs: the problem array of each member
             const uint32_t id = arrayId(exprp);
@@ -2373,8 +3191,124 @@ class DvsProblemBuilder final {
         if (VN_IS(exprp, StructSel) && VN_IS(VN_AS(exprp, StructSel)->fromp(), CMethodHard)) {
             return {DVS_ARRAY_MEMBER(fieldArrayId(exprp))};
         }
+        // An element of a dynamic array or queue: all its elements
+        if (AstCMethodHard* const atp = beforeElemp(exprp)) {
+            std::vector<uint32_t> ids;
+            const uint32_t id = arrayId(atp->fromp());
+            const size_t n = std::max<size_t>(1, arrayFields(atp->fromp()).size());
+            for (size_t i = 0; i < n; ++i) ids.push_back(DVS_ARRAY_MEMBER(id + i));
+            return ids;
+        }
         return randRefIds(exprp);
     }
+    // exprp, an item of 'solve before', if an element of a dynamic array or queue ('a[i]')
+    static AstCMethodHard* beforeElemp(AstNodeExpr* exprp) {
+        AstCMethodHard* const atp = VN_CAST(exprp, CMethodHard);
+        if (!atp || atp->method() != VCMethod::ARRAY_AT || !isDynArray(atp->fromp()->dtypep())) {
+            return nullptr;
+        }
+        return atp;
+    }
+#ifdef DVS_HAS_SOLVE_BEFORE
+    // An end of a 'solve before' edge (dvs_builder_add_before)
+    struct BeforeEnd final {
+        uint32_t end;  // An EXPR_VAR or EXPR_ELEM, or DVS_ARRAY_MEMBER of an array
+        uint32_t id;  // Its variable, or DVS_ARRAY_MEMBER of its array
+        bool elem;  // An element at an index, not all of id
+    };
+    // The ends of an item of 'solve before': an element of a dynamic array or queue (of a
+    // member of its unpacked structs) is that element at its index, which dv-solve folds per
+    // instance of a 'foreach'; a whole array is all its elements
+    std::vector<BeforeEnd> beforeEnds(AstNodeExpr* exprp) {
+        while (AstSel* const selp = VN_CAST(exprp, Sel)) exprp = selp->fromp();
+        std::vector<BeforeEnd> ends;
+        AstStructSel* const fieldp = VN_CAST(exprp, StructSel);
+        AstCMethodHard* const atp
+            = fieldp ? VN_CAST(fieldp->fromp(), CMethodHard) : beforeElemp(exprp);
+        if (atp && !dvsNestedDims(exprp->dtypep()) && !isNestedLeaf(exprp)) {
+            const Value index = expr(atp->pinsp());
+            if (fieldp) {
+                const uint32_t id = fieldArrayId(fieldp);
+                ends.push_back({elemValue(id, index).expr, DVS_ARRAY_MEMBER(id), true});
+                return ends;
+            }
+            const uint32_t id = arrayId(atp->fromp());
+            const size_t n = std::max<size_t>(1, arrayFields(atp->fromp()).size());
+            for (size_t i = 0; i < n; ++i) {
+                ends.push_back({elemValue(id + i, index).expr, DVS_ARRAY_MEMBER(id + i), true});
+            }
+            return ends;
+        }
+        for (const uint32_t id : beforeIds(exprp)) {
+            const uint32_t end
+                = (id & DVS_ARRAY_MEMBER(0)) ? id : dvs_builder_expr_var(m_builderp, id);
+            ends.push_back({end, id, false});
+        }
+        return ends;
+    }
+    // 'solve lhs before rhs' as edges of the problem, at this point (in the body of a
+    // dv-solve foreach, per element); dv-solve computes the stages
+    void addBefore(AstConstraintBefore* beforep) {
+        // Each with whether it is a member of a packed value
+        std::vector<std::pair<BeforeEnd, bool>> rhsEnds;
+        for (AstNode* rhsp = beforep->rhssp(); rhsp; rhsp = rhsp->nextp()) {
+            for (const BeforeEnd& end : beforeEnds(VN_AS(rhsp, NodeExpr))) {
+                rhsEnds.emplace_back(end, VN_IS(rhsp, Sel));
+            }
+        }
+        for (AstNode* lhsp = beforep->lhssp(); lhsp; lhsp = lhsp->nextp()) {
+            for (const BeforeEnd& lhs : beforeEnds(VN_AS(lhsp, NodeExpr))) {
+                for (const std::pair<BeforeEnd, bool>& rhs : rhsEnds) {
+                    // Members of the same packed value are solved together ('solve s.a
+                    // before s.b'), not in a circle
+                    if (lhs.id == rhs.first.id && (rhs.second || VN_IS(lhsp, Sel))) continue;
+                    dvs_builder_add_before(m_builderp, lhs.end, rhs.first.end);
+                    m_beforeEnds.insert(lhs.id);
+                    m_beforeEnds.insert(rhs.first.id);
+                    // Between whole variables, a cycle is certain (addSolveOrder)
+                    if (!lhs.elem && !rhs.first.elem) m_befores.emplace_back(lhs.id, rhs.first.id);
+                }
+            }
+        }
+    }
+    // Refuse a cycle of 'solve before' between whole variables: one between elements is
+    // known only at the call, which fails (dv-solve DVS_RANDOMIZE_ORDER_CYCLE). The variables
+    // selecting an item of a 'dist' of an expression are first
+    void addSolveOrder(AstNode* nodep) {
+        std::map<uint32_t, uint32_t> stages;
+        for (const std::pair<uint32_t, uint32_t>& before : m_befores) {
+            stages[before.first] = 1;
+            stages[before.second] = 1;
+        }
+        // Each pass lengthens the longest chain found by one; a chain longer than the
+        // number of variables is a cycle
+        bool changed = true;
+        for (size_t pass = 0; changed && pass <= stages.size(); ++pass) {
+            changed = false;
+            for (const std::pair<uint32_t, uint32_t>& before : m_befores) {
+                if (stages[before.second] <= stages[before.first]) {
+                    stages[before.second] = stages[before.first] + 1;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            unsupported(nodep, "circular 'solve before' ordering");
+            return;
+        }
+        if (m_distSels.empty()) return;
+        // The ordered variables after the selectors: a lower bound of their stages
+        for (const uint32_t id : m_beforeEnds) {
+            if (id & DVS_ARRAY_MEMBER(0)) {
+                dvs_builder_set_array_order(m_builderp, id & ~DVS_ARRAY_MEMBER(0), 2);
+            } else {
+                dvs_builder_set_var_order(m_builderp, id, 2);
+            }
+        }
+        for (const uint32_t id : m_distSels) dvs_builder_set_var_order(m_builderp, id, 1);
+    }
+#endif
+#ifndef DVS_HAS_SOLVE_BEFORE
     void addSolveOrder(AstNode* nodep) {
         std::map<uint32_t, uint32_t> stages;
         for (const std::pair<uint32_t, uint32_t>& before : m_befores) {
@@ -2415,6 +3349,7 @@ class DvsProblemBuilder final {
         }
         unsupported(nodep, "circular 'solve before' ordering");
     }
+#endif
     // Reference to a constant-pool array of the values
     static AstVarRef* newPoolArrayp(FileLine* fl, AstNodeDType* elemDTypep,
                                     const std::vector<AstConst*>& values) {
@@ -2474,7 +3409,12 @@ public:
             });
         }
     }
-    ~DvsProblemBuilder() { dvs_builder_destroy(m_builderp); }
+    ~DvsProblemBuilder() {
+        dvs_builder_destroy(m_builderp);
+        for (HiddenSlot& hidden : m_hiddenSlots) {
+            VL_DO_DANGLING(hidden.exprp->deleteTree(), hidden.exprp);
+        }
+    }
 
     // METHODS
     // The image of the problem of the site; empty if there is nothing to solve, or (m_failed)
@@ -2485,11 +3425,6 @@ public:
         // a std::randomize() with {...}
         AstNode* const sitep = classp ? classp : m_site.blocks.front().itemsp;
         if (m_site.part && !m_site.inlinePart) {
-            if (slotCount(classp) > DVS_MAX_SLOTS) {
-                unsupported(classp, "more than " + std::to_string(DVS_MAX_SLOTS)
-                                        + " rand class handles in a class");
-            }
-            dvs_builder_set_n_slots(m_builderp, slotCount(classp));
             // Every slot array, used or not: an import through a slot reads it
             for (AstVar* const slotp : slots(classp)) {
                 if (dvsIsSlotArray(slotp->dtypep())) slotArrayId(slotp);
@@ -2514,11 +3449,23 @@ public:
         }
         // A site part: the object, then the mirrors
         if (m_site.inlinePart) dvs_builder_set_n_slots(m_builderp, 1 + m_mirrors.size());
+        // A class part: the class's slots, then the hidden ones its constraints select
+        if (m_site.part && !m_site.inlinePart) {
+            if (siteSlotCount() > DVS_MAX_SLOTS) {
+                unsupported(classp, "more than " + std::to_string(DVS_MAX_SLOTS)
+                                        + " rand class handles in a class");
+            }
+            dvs_builder_set_n_slots(m_builderp, siteSlotCount());
+        }
+#ifndef DVS_HAS_MANY_SOFTS
         if (m_nSofts > DVS_MAX_SOFTS) {
             unsupported(sitep, "more than " + std::to_string(DVS_MAX_SOFTS)
                                    + " soft constraints in one randomize() call");
         }
-        if (!m_befores.empty() || !m_distSels.empty()) addSolveOrder(sitep);
+#endif
+        if (!m_befores.empty() || !m_beforeEnds.empty() || !m_distSels.empty()) {
+            addSolveOrder(sitep);
+        }
         // A variable that the constraints of another class named (a derived class, or
         // the class of the site, randomized before) is owned by a solver, so
         // __VBasicRand skips it: it is solved here too, unconstrained if nothing here names
@@ -2527,7 +3474,12 @@ public:
         if (classp && !m_site.checkOnly && !m_site.inlinePart) {
             classp->foreachMember([&](AstClass*, AstVar* varp) {
                 if (!varp->user3() || !dvsRandVarUnsupported(varp, m_site.part).empty()) return;
-                if (isDynArray(varp->dtypep())) {
+                if (dvsNestedDims(varp->dtypep())) {
+                    AstVarRef* const refp = new AstVarRef{
+                        varp->fileline(), VN_AS(varp->user2p(), NodeModule), varp, VAccess::READ};
+                    nested(refp);
+                    VL_DO_DANGLING(refp->deleteTree(), refp);
+                } else if (isDynArray(varp->dtypep())) {
                     randArrayId(varp);
                 } else {
                     randVarId(varp);
@@ -2546,6 +3498,19 @@ public:
                     UASSERT_OBJ(index == expected++, varp, "Export out of layout order");
                 }
             });
+#ifdef DVS_HAS_ARRAY_IMPORTS
+            // The array exports, in array layout order, read or not here
+            const std::map<const AstVar*, uint32_t>& layout = arrayLayout(classp);
+            classp->foreachMember([&](AstClass*, AstVar* varp) {
+                const auto it = layout.find(varp);
+                if (it == layout.end()) return;
+                const uint32_t id = randArrayId(varp);
+                m_exportedArrays.insert(id);
+                const int index = dvs_builder_add_array_export(m_builderp, id);
+                UASSERT_OBJ(index == static_cast<int>(it->second), varp,
+                            "Array export out of layout order");
+            });
+#endif
         }
         // Random sizes, at most the bound of a bounded queue (IEEE 1800-2023 7.10)
         if (!m_site.checkOnly) {
@@ -2555,21 +3520,50 @@ public:
                 // The other problem arrays of an array of structs have its size
                 const Value size{dvs_builder_expr_array_size(m_builderp, it.second), 32, true,
                                  false};
+                const AstNodeDType* const arrayDTypep = keyDTypep(it.first);
                 const size_t nFields
-                    = dvsStructFields(it.first->dtypep()->skipRefp()->subDTypep(), true).size();
+                    = structFields(arrayDTypep->skipRefp()->subDTypep(), true).size();
                 for (uint32_t id = it.second + 1; id < it.second + nFields; ++id) {
                     dvs_builder_set_array_size_random(m_builderp, id);
                     const Value fieldSize{dvs_builder_expr_array_size(m_builderp, id), 32, true,
                                           false};
-                    addHard(binary(DVS_BIN_EQ, fieldSize, size, true).expr, it.first->fileline());
+                    addHard(binary(DVS_BIN_EQ, fieldSize, size, true).expr,
+                            it.first.first->fileline());
                 }
-                const AstQueueDType* const qdtypep
-                    = VN_CAST(it.first->dtypep()->skipRefp(), QueueDType);
+                const AstQueueDType* const qdtypep = VN_CAST(arrayDTypep->skipRefp(), QueueDType);
                 if (!qdtypep || !qdtypep->boundp()) continue;
                 addHard(
                     binary(DVS_BIN_LTE, size, constant(qdtypep->boundConst() + 1, 32, true), true)
                         .expr,
-                    it.first->fileline());
+                    it.first.first->fileline());
+            }
+            // Of import arrays: the exporter's size is random if any part's is
+            for (const auto& it : m_importArrayIds) {
+                if (!m_sizedArrays.count(it.second)) continue;
+                dvs_builder_set_array_size_random(m_builderp, it.second);
+                const AstQueueDType* const qdtypep
+                    = VN_CAST(it.first.second->dtypep()->skipRefp(), QueueDType);
+                if (!qdtypep || !qdtypep->boundp()) continue;
+                const Value size{dvs_builder_expr_array_size(m_builderp, it.second), 32, true,
+                                 false};
+                addHard(
+                    binary(DVS_BIN_LTE, size, constant(qdtypep->boundConst() + 1, 32, true), true)
+                        .expr,
+                    it.first.second->fileline());
+            }
+            // Of nested arrays, the outer size
+            for (const auto& it : m_nesteds) {
+                if (it.second.outerId < 0) continue;
+                const uint32_t id = static_cast<uint32_t>(it.second.outerId);
+                dvs_builder_set_array_size_random(m_builderp, id);
+                const AstQueueDType* const qdtypep
+                    = VN_CAST(keyDTypep(it.first.first)->skipRefp(), QueueDType);
+                if (!qdtypep || !qdtypep->boundp()) continue;
+                const Value size{dvs_builder_expr_array_size(m_builderp, id), 32, true, false};
+                addHard(
+                    binary(DVS_BIN_LTE, size, constant(qdtypep->boundConst() + 1, 32, true), true)
+                        .expr,
+                    it.first.first.first->fileline());
             }
         }
         // The values of enum variables, and of the elements of arrays of enums
@@ -2649,6 +3643,22 @@ public:
         callp->dtypeSetBit();
         return callp;
     }
+    // bits if the rand_mode() of mode's variable, a member of classp, is off, else 0
+    static AstNodeExpr* newModeBitsp(FileLine* flp, AstClass* classp, const RandomizeMode& mode,
+                                     uint64_t bits) {
+        AstVar* const modeVarp = RandModeVars::randModeVarp(classp);
+        AstCMethodHard* const atp = new AstCMethodHard{
+            flp,
+            new AstVarRef{flp, VN_AS(modeVarp->user2p(), NodeModule), modeVarp, VAccess::READ},
+            VCMethod::ARRAY_AT, new AstConst{flp, mode.index}};
+        atp->dtypeSetUInt32();
+        AstCond* const condp = new AstCond{
+            flp, new AstEq{flp, atp, new AstConst{flp, AstConst::WidthedValue{}, 32, 0}},
+            new AstConst{flp, AstConst::Unsized64{}, bits},
+            new AstConst{flp, AstConst::Unsized64{}, 0}};
+        condp->dtypeSetUInt64();
+        return condp;
+    }
     // The call registering the part of the site's class, or nullptr if it is not supported
     AstNodeExpr* newPartCallp() {
         const std::vector<uint8_t> image = newImage();
@@ -2680,24 +3690,24 @@ public:
             if (!mode.usesMode) continue;
             const uint64_t bits = ((2ULL << (elementCount(slotp->dtypep()) - 1)) - 1)
                                   << slotIndex(classp, slotp);
-            AstVar* const modeVarp = RandModeVars::randModeVarp(classp);
-            AstCMethodHard* const atp = new AstCMethodHard{
-                flp,
-                new AstVarRef{flp, VN_AS(modeVarp->user2p(), NodeModule), modeVarp, VAccess::READ},
-                VCMethod::ARRAY_AT, new AstConst{flp, mode.index}};
-            atp->dtypeSetUInt32();
-            AstCond* const condp = new AstCond{
-                flp, new AstEq{flp, atp, new AstConst{flp, AstConst::WidthedValue{}, 32, 0}},
-                new AstConst{flp, AstConst::Unsized64{}, bits},
-                new AstConst{flp, AstConst::Unsized64{}, 0}};
-            condp->dtypeSetUInt64();
-            inactivep = new AstOr{flp, inactivep, condp};
+            inactivep = new AstOr{flp, inactivep, newModeBitsp(flp, classp, mode, bits)};
+            inactivep->dtypeSetUInt64();
+        }
+        // A hidden slot: its array's
+        for (size_t i = 0; i < m_hiddenSlots.size(); ++i) {
+            const RandomizeMode mode = {.asUQuad = m_hiddenSlots[i].arrayp->user1()};
+            if (!mode.usesMode) continue;
+            inactivep = new AstOr{
+                flp, inactivep, newModeBitsp(flp, classp, mode, 1ULL << (slotCount(classp) + i))};
             inactivep->dtypeSetUInt64();
         }
         callp->addPinsp(inactivep);
         for (const Arg& arg : m_args) callp->addPinsp(newArgp(flp, arg));
         for (AstVar* const slotp : slots(classp)) {
             callp->addPinsp(newArgRefp(flp, {slotp, false}, VAccess::READWRITE));
+        }
+        for (const HiddenSlot& hidden : m_hiddenSlots) {
+            callp->addPinsp(newArgRefp(flp, {hidden.varp, false}, VAccess::READWRITE));
         }
         callp->dtypeSetBit();
         return callp;
@@ -2734,6 +3744,25 @@ AstClass* dvsHandleClassp(const AstNodeDType* dtypep) {
     }
     const AstClassRefDType* const refp = VN_CAST(dtypep, ClassRefDType);
     return refp ? refp->classp() : nullptr;
+}
+
+bool dvsArrayImports() {
+#ifdef DVS_HAS_ARRAY_IMPORTS
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool dvsIsArrayExport(const AstVar* varp) {
+    const AstNodeDType* const dtypep = varp->dtypep()->skipRefp();
+    if (!varp->rand().isRandomizable() || varp->lifetime().isStatic()
+        || !(VN_IS(dtypep, DynArrayDType) || VN_IS(dtypep, QueueDType)) || dvsNestedDims(dtypep)) {
+        return false;
+    }
+    const AstNodeDType* const elemDTypep = dtypep->subDTypep()->skipRefp();
+    return elemDTypep->isIntegralOrPacked() && elemDTypep->width() <= VL_QUADSIZE
+           && dvsRandVarUnsupported(varp, true).empty();
 }
 
 bool dvsIsSlotArray(const AstNodeDType* dtypep) {
@@ -2794,6 +3823,15 @@ static std::string structUnsupported(const AstNodeDType* dtypep) {
     for (const AstMemberDType* memberp = dvsUnpackedStructp(dtypep)->membersp(); memberp;
          memberp = VN_AS(memberp->nextp(), MemberDType)) {
         if (!memberp->rand().isRandomizable()) continue;
+        // A dynamic array, queue, associative or nested array: problem arrays of its own
+        if (isDynArray(memberp->subDTypep()) || dvsNestedDims(memberp->subDTypep())) {
+            if (memberp->rand().isRandC()) {
+                return "randc dynamic array, queue or associative array";
+            }
+            const std::string why = dvsMemberArrayUnsupported(memberp->subDTypep());
+            if (!why.empty()) return why;
+            continue;
+        }
         const AstNodeDType* leafDTypep = memberp->subDTypep()->skipRefp();
         while (const AstUnpackArrayDType* const adtypep = VN_CAST(leafDTypep, UnpackArrayDType)) {
             leafDTypep = adtypep->subDTypep()->skipRefp();
@@ -2813,21 +3851,88 @@ static std::string structUnsupported(const AstNodeDType* dtypep) {
 }
 
 // Why the builder cannot solve dtypep, the elements of a dynamic array or queue or the leaves
-// of an associative array, which are unpacked structs: the problem arrays of their rand
-// members (dvsStructFields), of integral values of at most 64 bits; or "" if it can
-static std::string fieldsUnsupported(const AstNodeDType* dtypep) {
+// of an associative array (or of a nested array, unless elems), which are unpacked structs:
+// the problem arrays of their rand members (dvsStructFields), of integral values of at most
+// 64 bits, or if elems of fixed-size unpacked arrays of them (one per element); or "" if it
+// can
+static std::string fieldsUnsupported(const AstNodeDType* dtypep, bool elems) {
     const std::vector<const AstMemberDType*> fields = dvsStructFields(dtypep, true);
     if (fields.empty()) return "random variable of type " + dtypep->prettyDTypeNameQ();
     for (const AstMemberDType* const memberp : fields) {
         const AstNodeDType* const memberDTypep = memberp->subDTypep()->skipRefp();
-        if (!memberDTypep->isIntegralOrPacked() || memberDTypep->width() > VL_QUADSIZE) {
+        const AstNodeDType* leafDTypep = memberDTypep;
+        while (const AstUnpackArrayDType* const adtypep = VN_CAST(leafDTypep, UnpackArrayDType)) {
+            if (!elems) break;
+            leafDTypep = adtypep->subDTypep()->skipRefp();
+        }
+        if (isDynArray(leafDTypep) || dvsNestedDims(leafDTypep)) {
+            // Would be a problem array per element
+            return "random member of type " + memberDTypep->prettyDTypeNameQ()
+                   + " of a struct that is an element of an array other than a fixed-size one";
+        }
+        if (!leafDTypep->isIntegralOrPacked() || leafDTypep->width() > VL_QUADSIZE) {
             return "random member of type " + memberDTypep->prettyDTypeNameQ() + " of a struct";
         }
     }
     return "";
 }
 
+AstVarRef* dvsRandPathBase(const AstNodeExpr* nodep) {
+    bool member = false;
+    while (true) {
+        if (const AstStructSel* const selp = VN_CAST(nodep, StructSel)) {
+            const AstMemberDType* const memberp = dvsStructSelMemberp(selp);
+            if (!memberp || !memberp->rand().isRandomizable()) return nullptr;
+            member = true;
+            nodep = selp->fromp();
+        } else if (const AstArraySel* const selp = VN_CAST(nodep, ArraySel)) {
+            if (!VN_IS(selp->fromp()->dtypep()->skipRefp(), UnpackArrayDType)) return nullptr;
+            nodep = selp->fromp();
+        } else {
+            break;
+        }
+    }
+    AstVarRef* const refp = VN_CAST(const_cast<AstNodeExpr*>(nodep), VarRef);
+    return member && refp && refp->varp()->rand().isRandomizable() ? refp : nullptr;
+}
+
+std::string dvsMemberArrayUnsupported(const AstNodeDType* dtypep) {
+    const std::string what
+        = "random member of type " + dtypep->skipRefp()->prettyDTypeNameQ() + " of a struct, ";
+    if (dvsNestedDims(dtypep)) {
+        const std::string why = dvsNestedUnsupported(dtypep, true);
+        if (!why.empty()) return why;
+        const AstNodeDType* const leafp = dvsNestedLeafDTypep(dtypep)->skipRefp();
+        if (!leafp->isIntegralOrPacked()) return what + "a nested array of unpacked structs";
+        return "";
+    }
+    const AstNodeDType* const skipp = dtypep->skipRefp();
+    if (const AstAssocArrayDType* const adtypep = VN_CAST(skipp, AssocArrayDType)) {
+        const AstNodeDType* const keyDTypep = adtypep->keyDTypep()->skipRefp();
+        const AstBasicDType* const basicp = VN_CAST(keyDTypep, BasicDType);
+        if (!keyDTypep->isIntegralOrPacked() && !(basicp && basicp->isString())) {
+            return "associative array with keys of type " + keyDTypep->prettyDTypeNameQ();
+        }
+    }
+    const AstNodeDType* const elemDTypep = skipp->subDTypep()->skipRefp();
+    if (!elemDTypep->isIntegralOrPacked()) {
+        return what + "an array of class handles, unpacked structs or arrays";
+    }
+    if (elemDTypep->width() > VL_QUADSIZE) return what + "an array of values wider than 64 bits";
+    return "";
+}
+
 std::string dvsRandVarUnsupported(const AstVar* varp, bool part) {
+    // A nested array is solved as problem arrays of its leaves
+    if (dvsNestedDims(varp->dtypep())) {
+        const std::string why = dvsNestedUnsupported(varp->dtypep(), true);
+        if (!why.empty()) return why;
+        if (varp->isRandC()) {
+            return part ? "randc variable in a constraint across objects"
+                        : "randc dynamic array, queue or associative array";
+        }
+        return "";
+    }
     // An unpacked array is solved element by element, a dynamic array or queue as an array
     const AstNodeDType* dtypep = varp->dtypep()->skipRefp();
     std::string fieldsWhy;  // Of unpacked structs, in problem arrays: fieldsUnsupported()
@@ -2856,7 +3961,7 @@ std::string dvsRandVarUnsupported(const AstVar* varp, bool part) {
             }
             if (dvsUnpackedStructp(dtypep)) {
                 fields = true;
-                fieldsWhy = fieldsUnsupported(dtypep);
+                fieldsWhy = fieldsUnsupported(dtypep, true);
             } else if (dtypep->isIntegralOrPacked() && dtypep->width() > VL_QUADSIZE) {
                 return "associative array of arrays of values wider than 64 bits";
             }
@@ -2867,7 +3972,7 @@ std::string dvsRandVarUnsupported(const AstVar* varp, bool part) {
         // Of unpacked structs: a problem array per rand member (its elements' members)
         if (!dvsStructFields(dtypep, true).empty()) {
             fields = true;
-            fieldsWhy = fieldsUnsupported(dtypep);
+            fieldsWhy = fieldsUnsupported(dtypep, true);
         }
     } else {
         while (const AstUnpackArrayDType* const adtypep = VN_CAST(dtypep, UnpackArrayDType)) {
@@ -2921,6 +4026,181 @@ bool dvsAssocOrdinalKeys(const AstNodeDType* dtypep) {
     const AstNodeDType* const keyDTypep = adtypep->keyDTypep()->skipRefp();
     return dvsAssocLeaves(dtypep) || !keyDTypep->isIntegralOrPacked()
            || keyDTypep->width() > VL_QUADSIZE;
+}
+
+// The dimensions of dtypep, a nested array through vias (dvsNestedDims), or 0; if elemsp, the
+// elements of each dimension, the last the leaves (not skipped)
+static uint32_t nestedWalk(const AstNodeDType* dtypep, const DvsNestVias& vias,
+                           std::vector<const AstNodeDType*>* elemsp = nullptr) {
+    uint32_t dims = 0;
+    bool dyn = false;
+    for (const AstNodeDType* skipp = dtypep->skipRefp();; skipp = dtypep->skipRefp()) {
+        if (VN_IS(skipp, DynArrayDType) || VN_IS(skipp, QueueDType)) {
+            dyn = true;
+        } else if (!VN_IS(skipp, UnpackArrayDType)) {
+            break;
+        }
+        dtypep = skipp->subDTypep();
+        ++dims;
+        if (elemsp) elemsp->push_back(dtypep);
+        if (dims > vias.size() || !vias[dims - 1]) continue;
+        // A member of the elements, an unpacked struct, that is the next dimension. Not a
+        // rand one: of a fixed-size array of structs at constant indices, that member is an
+        // array of its own ('sa[1].q', ArrayKey); of a dynamic one, its elements' problem
+        // arrays ('q[i].m[2]', Field), or not supported.
+        const AstMemberDType* const memberp = vias[dims - 1];
+        if (memberp->rand().isRandomizable()) return 0;
+        const AstStructDType* const structp = VN_CAST(dtypep->skipRefp(), StructDType);
+        if (!structp || structp->packed()) return 0;
+        bool found = false;
+        for (const AstMemberDType* mp = structp->membersp(); mp;
+             mp = VN_AS(mp->nextp(), MemberDType)) {
+            found = found || mp == memberp;
+        }
+        if (!found) return 0;
+        dtypep = memberp->subDTypep();
+        const AstNodeDType* const nextp = dtypep->skipRefp();
+        if (!VN_IS(nextp, DynArrayDType) && !VN_IS(nextp, QueueDType)
+            && !VN_IS(nextp, UnpackArrayDType)) {
+            return 0;
+        }
+    }
+    if (vias.size() >= dims && !vias.empty()) return 0;  // A member of the leaves
+    return dims >= 2 && dyn && !VN_IS(dtypep->skipRefp(), AssocArrayDType) ? dims : 0;
+}
+
+uint32_t dvsNestedDims(const AstNodeDType* dtypep, const DvsNestVias& vias) {
+    return nestedWalk(dtypep, vias);
+}
+
+std::vector<const AstNodeDType*> dvsNestedElemDTypes(const AstNodeDType* dtypep,
+                                                     const DvsNestVias& vias) {
+    std::vector<const AstNodeDType*> elems;
+    nestedWalk(dtypep, vias, &elems);
+    return elems;
+}
+
+const AstNodeDType* dvsNestedLeafDTypep(const AstNodeDType* dtypep, const DvsNestVias& vias) {
+    const std::vector<const AstNodeDType*> elems = dvsNestedElemDTypes(dtypep, vias);
+    return elems.back()->skipRefToEnump();
+}
+
+std::string dvsNestedUnsupported(const AstNodeDType* dtypep, bool rand, const DvsNestVias& vias) {
+    // Each leaf's index in a fixed-size dimension is its storage index
+    const AstNodeDType* dimp = dtypep->skipRefp();
+    const std::vector<const AstNodeDType*> elems = dvsNestedElemDTypes(dtypep, vias);
+    for (size_t dim = 0; dim < elems.size(); ++dim) {
+        const AstUnpackArrayDType* const adtypep = VN_CAST(dimp, UnpackArrayDType);
+        if (adtypep && adtypep->declRange().lo() != 0) {
+            return "nested array with a fixed-size dimension whose indices do not start at 0";
+        }
+        // Not through a rand member (nestedWalk())
+        const AstMemberDType* const viap = dim < vias.size() ? vias[dim] : nullptr;
+        dimp = (viap ? viap->subDTypep() : elems[dim])->skipRefp();
+    }
+    const AstNodeDType* const leafp = dvsNestedLeafDTypep(dtypep, vias)->skipRefp();
+    if (dvsUnpackedStructp(leafp)) {
+        if (rand) return fieldsUnsupported(leafp, false);
+        if (!dvsStructFields(leafp, false).empty()) return "";
+    } else if (leafp->isIntegralOrPacked()) {
+        if (leafp->width() <= VL_QUADSIZE) return "";
+        return "nested array of values wider than 64 bits";
+    }
+    return "random variable of type " + dtypep->prettyDTypeNameQ();
+}
+
+const AstMemberDType* dvsStructSelMemberp(const AstStructSel* selp) {
+    const AstStructDType* const structp
+        = VN_CAST(selp->fromp()->dtypep()->skipRefp(), StructDType);
+    if (!structp) return nullptr;
+    for (const AstMemberDType* memberp = structp->membersp(); memberp;
+         memberp = VN_AS(memberp->nextp(), MemberDType)) {
+        if (memberp->name() == selp->name()) return memberp;
+    }
+    return nullptr;
+}
+
+AstNodeExpr* dvsNestedPath(AstNodeExpr* nodep, std::vector<AstNodeExpr*>* indicesp,
+                           DvsNestVias* viasp) {
+    // The selects from nodep down: of an element (its index), or of a member of an element
+    struct Step final {
+        AstNodeExpr* indexp;  // Of an element, else nullptr
+        const AstMemberDType* memberp;  // Of a member, else nullptr
+    };
+    std::vector<Step> steps;
+    std::vector<AstNodeExpr*> bases;  // Below each step
+    const auto isElem = [](AstNodeExpr* exprp) -> AstNodeExpr* {
+        AstCMethodHard* const atp = VN_CAST(exprp, CMethodHard);
+        // An element whose method is called is 'atWrite'
+        if (atp
+            && (atp->method() == VCMethod::ARRAY_AT
+                || atp->method() == VCMethod::ARRAY_AT_WRITE)) {
+            return atp->fromp();
+        }
+        if (AstArraySel* const selp = VN_CAST(exprp, ArraySel)) return selp->fromp();
+        return nullptr;
+    };
+    while (true) {
+        if (AstNodeExpr* const fromp = isElem(nodep)) {
+            AstCMethodHard* const atp = VN_CAST(nodep, CMethodHard);
+            steps.push_back({atp ? atp->pinsp() : VN_AS(nodep, ArraySel)->bitp(), nullptr});
+            nodep = fromp;
+        } else if (AstStructSel* const selp = VN_CAST(nodep, StructSel)) {
+            const AstMemberDType* const memberp = dvsStructSelMemberp(selp);
+            if (!memberp || !isElem(selp->fromp())) break;
+            steps.push_back({nullptr, memberp});
+            nodep = selp->fromp();
+        } else {
+            break;
+        }
+        bases.push_back(nodep);
+    }
+    // The outermost base that is a nested array
+    for (size_t n = steps.size(); n; --n) {
+        if (steps[n - 1].memberp) continue;  // A base is an array, its element selected
+        std::vector<AstNodeExpr*> indices;
+        DvsNestVias vias;
+        for (size_t i = n; i-- > 0;) {
+            if (steps[i].indexp) {
+                indices.push_back(steps[i].indexp);
+                vias.push_back(nullptr);
+            } else {
+                vias.back() = steps[i].memberp;
+            }
+        }
+        while (!vias.empty() && !vias.back()) vias.pop_back();
+        // A member of the leaves, or of elements that are not a dimension, is not one; a row
+        // through a member ('q[i].m') is
+        if (!dvsNestedDims(bases[n - 1]->dtypep(), vias)) continue;
+        if (indicesp) *indicesp = indices;
+        if (viasp) *viasp = vias;
+        return bases[n - 1];
+    }
+    return nullptr;
+}
+
+AstNodeExpr* dvsNestedRowsForeach(const AstConstraintForeach* nodep) {
+    const AstForeachHeader* const headerp = nodep->headerp();
+    const AstVarRef* const refp = VN_CAST(headerp->fromp(), VarRef);
+    const AstNodeDType* const dtypep = headerp->fromp()->dtypep()->skipRefp();
+    if (!refp || (!VN_IS(dtypep, DynArrayDType) && !VN_IS(dtypep, QueueDType))
+        || !headerp->elementsp() || headerp->elementsp()->nextp() || !nodep->bodyp()) {
+        return nullptr;
+    }
+    const AstNodeDType* const elemDTypep = dtypep->subDTypep();
+    if (!dvsUnpackedStructp(elemDTypep->skipRefp())
+        || !dvsStructFields(elemDTypep, refp->varp()->rand().isRandomizable()).empty()) {
+        return nullptr;
+    }
+    AstNodeExpr* foundp = nullptr;
+    nodep->bodyp()->foreachAndNext([&](AstNodeExpr* exprp) {
+        if (foundp) return;
+        DvsNestVias vias;
+        AstNodeExpr* const basep = dvsNestedPath(exprp, nullptr, &vias);
+        const AstVarRef* const baseRefp = VN_CAST(basep, VarRef);
+        if (baseRefp && baseRefp->varp() == refp->varp() && !vias.empty()) foundp = exprp;
+    });
+    return foundp;
 }
 
 bool dvsWideSite(const DvsSite& site) {

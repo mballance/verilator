@@ -37,15 +37,15 @@ t_constraint_dist_randmode_unsup                 unsupported  # Unsupported: 'di
 t_constraint_dist_range                          pass
 t_constraint_dist_weight                         pass
 t_constraint_dyn_array_reduction                 pass
-t_constraint_dyn_queue_basic                     unsupported  # Unsupported: 'foreach' over more than one dimension of 'int$[$]$[$]' with --solver-dvs
-t_constraint_dyn_size_class                      unsupported  # Unsupported: dynamic array or queue of another object in a constraint with --solver-dvs
+t_constraint_dyn_queue_basic                     pass
+t_constraint_dyn_size_class                      pass
 t_constraint_dyn_size_inline                     pass
 t_constraint_dynarray_randmode                   pass
 t_constraint_dynarray_struct                     unsupported  # Unsupported: dynamic array or queue in randomize() with {...} on a class with rand class handles, or extended with constraints with --solver-dvs
-t_constraint_enum_lambda_arg                     unsupported  # Unsupported: operator 'find' on random variables with --solver-dvs
+t_constraint_enum_lambda_arg                     pass
 t_constraint_extern                              pass
 t_constraint_extern_bad                          pass
-t_constraint_foreach                             unsupported  # Unsupported: circular 'solve before' ordering with --solver-dvs
+t_constraint_foreach                             pass
 t_constraint_foreach_classref                    pass
 t_constraint_func_call                           unsupported  # Unsupported: operator FUNCREF 'get_min_value' on random variables with --solver-dvs
 t_constraint_func_call_root_varref               unsupported  # Unsupported: operator FUNCREF 'F' on random variables with --solver-dvs
@@ -109,8 +109,8 @@ t_constraint_solver_cmake                        n/a          # tests the SMT so
 t_constraint_solver_log                          pass
 t_constraint_state                               pass
 t_constraint_struct                              unsupported  # Unsupported: member of a struct other than a rand member of an element of a random dynamic array or queue, or an integral one of a dynamic array or queue that is not random with --solver-dvs
-t_constraint_struct_complex                      unsupported  # Unsupported: array select of an array that is not a random variable of this object with --solver-dvs
-t_constraint_struct_unref                        unsupported  # Unsupported: member of a struct other than a rand member of an element of a random dynamic array or queue, or an integral one of a dynamic array or queue that is not random with --solver-dvs
+t_constraint_struct_complex                      pass
+t_constraint_struct_unref                        pass
 t_constraint_sysfunc                             unsupported  # Unsupported: operator ONEHOT on random variables with --solver-dvs
 t_constraint_unique_cond                         unsupported  # Unsupported: 'unique' in a conditional constraint or a block with constraint_mode() with --solver-dvs
 t_constraint_unique_dyn                          pass
@@ -142,15 +142,25 @@ t_dvs_dist                                       pass
 t_dvs_dist_cond                                  pass
 t_dvs_dyn                                        pass
 t_dvs_enum                                       pass
+t_dvs_find_size                                  pass
+t_dvs_find_size_unsup                            pass
 t_dvs_foreach                                    pass
 t_dvs_global                                     pass
 t_dvs_mode                                       pass
+t_dvs_nested_array                               pass
+t_dvs_nested_array_size                          pass
+t_dvs_nested_array_unsup                         pass
+t_dvs_nested_member                              pass
 t_dvs_null                                       pass
 t_dvs_ops                                        pass
 t_dvs_randmode                                   pass
 t_dvs_soft                                       pass
+t_dvs_soft_many                                  pass
+t_dvs_solve_before_elem                          pass
 t_dvs_std                                        pass
 t_dvs_struct                                     pass
+t_dvs_struct_member_array                        pass
+t_dvs_struct_member_array_unsup                  pass
 t_dvs_unique                                     pass
 t_dvs_unsup                                      pass
 t_dvs_with                                       pass
@@ -226,7 +236,7 @@ t_randomize_prepost                              pass
 t_randomize_prepost_nested                       fail         # internal fault: V3StackCount recurses without end on the cycle of rand class handles (upstream #9063 test); the nested randomize() is not marked recursive
 t_randomize_prepost_with_baseref                 pass
 t_randomize_queue_constraints                    pass
-t_randomize_queue_size                           unsupported  # Unsupported: random variable of type 'int$[$]' with --solver-dvs
+t_randomize_queue_size                           pass
 t_randomize_queue_size_element                   pass
 t_randomize_queue_wide                           unsupported  # Unsupported: expression wider than 64 bits on random variables with --solver-dvs
 t_randomize_rand_mode                            pass
@@ -241,7 +251,7 @@ t_randomize_scoped_arg_array_randmode            unsupported  # Unsupported: ran
 t_randomize_shift_distribution                   pass
 t_randomize_soft                                 pass
 t_randomize_soft_cross_object                    pass
-t_randomize_soft_foreach                         unsupported  # Unsupported: more than 64 soft constraints in one randomize() call with --solver-dvs
+t_randomize_soft_foreach                         pass
 t_randomize_soft_relaxation                      pass
 t_randomize_soft_solve_before                    pass
 t_randomize_solve_before_diversity               pass
@@ -270,7 +280,7 @@ t_randomize_unpacked_struct_no_rand_members      pass
 t_randomize_unpacked_wide                        unsupported  # Unsupported: random variable wider than 64 bits with --solver-dvs
 t_randomize_with_constraint                      pass
 t_randomize_with_dyn_arr                         pass
-t_randomize_with_dyn_arr_multi_dyn               unsupported  # Unsupported: random variable of type 'int$[]' with --solver-dvs
+t_randomize_with_dyn_arr_multi_dyn               pass
 t_randomize_with_dyn_arr_multi_dyn_unsup         n/a          # golden is the SMT back-end's refusal of a caller's random array captured in 'with'; dv-solve reads it as a state value (t_dvs_with)
 t_randomize_with_dyn_arr_unsup                   n/a          # golden is the SMT back-end's refusal of a random index into a non-random array; dv-solve accepts it
 t_randomize_with_enum                            pass

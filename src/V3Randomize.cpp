@@ -2087,8 +2087,18 @@ class RandomizeVisitor final : public VNVisitor {
                 AstVar* const randcVarp = newRandcVarsp(memberVarp, nodep);
                 AstVarRef* const refp
                     = new AstVarRef{memberVarp->fileline(), classp, memberVarp, VAccess::WRITE};
-                AstNodeStmt* const stmtp = newRandStmtsp(fl, refp, randcVarp, basicFvarp);
+                AstNodeStmt* stmtp = newRandStmtsp(fl, refp, randcVarp, basicFvarp);
                 if (!refp->backp()) VL_DO_DANGLING(refp->deleteTree(), refp);
+                // An array of class handles: its rand_mode() covers the randomize() of each
+                // element (that of a scalar's element covers its own assignment)
+                const AstNodeDType* leafp = dtypep;
+                while (VN_IS(leafp, NodeArrayDType) || VN_IS(leafp, DynArrayDType)
+                       || VN_IS(leafp, QueueDType) || VN_IS(leafp, AssocArrayDType)) {
+                    leafp = leafp->subDTypep()->skipRefp();
+                }
+                if (stmtp && VN_IS(leafp, ClassRefDType)) {
+                    stmtp = wrapIfRandMode(nodep, memberVarp, stmtp);
+                }
                 basicRandomizep->addStmtsp(
                     new AstBegin{fl, m_uniqueNames.get("__VrandBlock"), stmtp, false});
             }

@@ -1,0 +1,53 @@
+%Error: t/t_dvs_struct_member_array_unsup.v:138:35: Unsupported: member of an unpacked struct in randomize() with {...} on a class with rand class handles, or extended with constraints with --solver-dvs
+  138 |     void'(w.randomize() with {s.d.size() == 2;});
+      |                                   ^~~~
+        ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
+%Error: t/t_dvs_struct_member_array_unsup.v:16:17: Unsupported: random member of type 'class Item$[]' of a struct, an array of class handles, unpacked structs or arrays with --solver-dvs
+                                                 : ... note: In instance 't'
+   16 |   constraint c {s.h.size() == 2;}
+      |                 ^
+%Error: t/t_dvs_struct_member_array_unsup.v:23:17: Unsupported: random member of type 'struct OfStructs.e_t$[$]' of a struct, an array of class handles, unpacked structs or arrays with --solver-dvs
+                                                 : ... note: In instance 't'
+   23 |   constraint c {s.q.size() == 2;}
+      |                 ^
+%Error: t/t_dvs_struct_member_array_unsup.v:29:17: Unsupported: random member of type 'int$[0:1]$[int]' of a struct, an array of class handles, unpacked structs or arrays with --solver-dvs
+                                                 : ... note: In instance 't'
+   29 |   constraint c {s.a[1][0] == 2;}
+      |                 ^
+%Error: t/t_dvs_struct_member_array_unsup.v:36:20: Unsupported: index of an array of unpacked structs, selecting a dynamic array, queue or associative array member, that is not a constant or a 'foreach' index with --solver-dvs
+                                                 : ... note: In instance 't'
+   36 |   constraint c {sa[k].d.size() == 2;}
+      |                    ^
+%Error: t/t_dvs_struct_member_array_unsup.v:43:19: Unsupported: index of an array of unpacked structs, selecting a dynamic array, queue or associative array member, that is out of range or not a constant or a 'foreach' index with --solver-dvs
+                                                 : ... note: In instance 't'
+   43 |   constraint c {sa[k].d.size() == 2;}
+      |                   ^
+%Error: t/t_dvs_struct_member_array_unsup.v:49:19: Unsupported: member of a struct of type 'int$[]' as a whole in a constraint with --solver-dvs
+                                                 : ... note: In instance 't'
+   49 |   constraint c {s.d.sum() == 5;}
+      |                   ^
+%Error: t/t_dvs_struct_member_array_unsup.v:55:26: Unsupported: random member of type 'int$[]' of a struct that is an element of an array other than a fixed-size one with --solver-dvs
+                                                 : ... note: In instance 't'
+   55 |   constraint c {foreach (q[i]) q[i].d.size() == 1;}
+      |                          ^
+%Error: t/t_dvs_struct_member_array_unsup.v:55:32: Unsupported: random member of type 'int$[]' of a struct that is an element of an array other than a fixed-size one with --solver-dvs
+                                                 : ... note: In instance 't'
+   55 |   constraint c {foreach (q[i]) q[i].d.size() == 1;}
+      |                                ^
+%Error: t/t_dvs_struct_member_array_unsup.v:65:32: Unsupported: dynamic array, queue or associative array member of the elements of a dynamic array, queue or associative array with --solver-dvs
+                                                 : ... note: In instance 't'
+   65 |   constraint c {foreach (q[i]) foreach (q[i].d[j]) x != q[i].d[j];}
+      |                                ^~~~~~~
+%Error: t/t_dvs_struct_member_array_unsup.v:74:44: Unsupported: index of a member of fixed-size unpacked arrays of the elements of a dynamic array, queue or associative array that is not a constant or a 'foreach' index with --solver-dvs
+                                                 : ... note: In instance 't'
+   74 |   constraint c {foreach (q[i]) q[i].f[q[i].a] == 1;}
+      |                                            ^
+%Error: t/t_dvs_struct_member_array_unsup.v:81:39: Unsupported: unpacked array comparison of an expression with --solver-dvs
+                                                 : ... note: In instance 't'
+   81 |   constraint c {foreach (aa[k]) aa[k].f == '{1, 2, 3};}
+      |                                       ^
+%Error: t/t_dvs_struct_member_array_unsup.v:87:12: Unsupported: rand_mode() of an unpacked struct with a dynamic array, queue or associative array member with --solver-dvs
+                                                 : ... note: In instance 't'
+   87 |   rand s_t s;
+      |            ^
+%Error: Exiting due to

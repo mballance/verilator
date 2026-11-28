@@ -1,0 +1,26 @@
+%Error: t/t_dvs_find_size_unsup.v:20:29: Unsupported: operator 'find_first' on random variables with --solver-dvs
+                                       : ... note: In instance 't'
+   20 |   constraint c_elem {v == a.find_first(x) with (x > 8'd5)[0];}
+      |                             ^~~~~~~~~~
+        ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
+%Error: t/t_dvs_find_size_unsup.v:21:45: Unsupported: member of the 'item' of an array reduction or locator method over an array of unpacked structs other than a fixed-size one indexed from 0 with --solver-dvs
+                                       : ... note: In instance 't'
+   21 |   constraint c_dyn {d.find(item) with (item.len > 4'd2).size() == 1;}
+      |                                             ^~~
+%Error: t/t_dvs_find_size_unsup.v:22:49: Unsupported: member of the 'item' of an array reduction or locator method over an array of unpacked structs other than a fixed-size one indexed from 0 with --solver-dvs
+                                       : ... note: In instance 't'
+   22 |   constraint c_dyn_sum {d.sum() with (int'(item.len)) == 7;}
+      |                                                 ^~~
+%Error: t/t_dvs_find_size_unsup.v:23:23: Unsupported: unpacked struct as a whole in a constraint with --solver-dvs
+                                       : ... note: In instance 't'
+   23 |   constraint c_range {f.find(item) with (item.len == 4'd1).size() == 1;}
+      |                       ^
+%Error: t/t_dvs_find_size_unsup.v:23:47: Unsupported: member of the 'item' of an array reduction or locator method over an array of unpacked structs other than a fixed-size one indexed from 0 with --solver-dvs
+                                       : ... note: In instance 't'
+   23 |   constraint c_range {f.find(item) with (item.len == 4'd1).size() == 1;}
+      |                                               ^~~
+%Error: t/t_dvs_find_size_unsup.v:24:52: Unsupported: array reduction or locator method over an array that is not random, other than a fixed-size one indexed from 0, whose 'with' expression reads a random variable or a loop index with --solver-dvs
+                                       : ... note: In instance 't'
+   24 |   constraint c_state {s.find(item) with (item > v).size() == 1;}
+      |                                                    ^~~~
+%Error: Exiting due to

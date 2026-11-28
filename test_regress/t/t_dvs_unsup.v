@@ -284,7 +284,7 @@ endclass
 class Unpacked;
   typedef struct {
     rand bit [3:0] hi;
-    rand bit [3:0] lo[];
+    rand bit [3:0] lo[int][2];
   } pair_t;
   rand pair_t p;
   constraint c {p.hi != 0;}
@@ -421,7 +421,7 @@ endclass
 
 class Locator;
   rand bit [7:0] arr[4];
-  constraint c {arr.find(item) with (item == 8'd1).size() > 0;}
+  constraint c {arr.find_first(item) with (item > 8'd1)[0] == 8'd2;}
 endclass
 
 class FuncWith;
@@ -440,7 +440,7 @@ endclass
 
 class HandleQueueIndex;
   rand Sub hs[$];
-  int k;
+  rand int k;  // A state index is supported (t_dvs_global_state_index)
   constraint c {hs[k].v == 1;}
 endclass
 

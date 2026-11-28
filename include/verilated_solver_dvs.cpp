@@ -60,6 +60,34 @@ size_t vlDvsSetRef(dvs_ref_t& ref, IData info) {
     return VL_WORDS_I(ref.width);
 }
 
+// After the size phase, the size of each array of a nested array that follows its outer size
+// (VlDvsArray::derived), from the outer size solved, if it is solved; arrays are each array
+// argument (nullptr for a slot array) and its size
+void vlDvsDeriveSizes(const std::vector<std::pair<const VlDvsArray*, uint32_t*>>& arrays) {
+    for (const auto& it : arrays) {
+        if (!it.first || !it.first->derived) continue;
+        for (const auto& outerIt : arrays) {
+            if (outerIt.first && outerIt.first->outer
+                && outerIt.first->queuep == it.first->queuep) {
+                *it.second
+                    = static_cast<uint32_t>(it.first->derived(it.first->queuep, *outerIt.second));
+                break;
+            }
+        }
+    }
+}
+
+// Whether array a of the problem of handlep is an import array, passed no argument
+bool vlDvsArrayImport(const dvs_handle_t* handlep, uint32_t a) {
+#ifdef DVS_HAS_ARRAY_IMPORTS
+    return dvs_handle_array_import(handlep, a) != DVS_NO_IMPORT;
+#else
+    (void)handlep;
+    (void)a;
+    return false;
+#endif
+}
+
 }  // namespace
 
 //======================================================================
@@ -217,6 +245,9 @@ public:
                 sizes[i] = static_cast<uint32_t>(arrays[i].size(arrays[i].queuep));
             }
             result = dvs_randomize_sizes(handle.m_handlep, refs.data(), sizes.data(), seed);
+            std::vector<std::pair<const VlDvsArray*, uint32_t*>> sized;
+            for (size_t i = 0; i < nArrays; ++i) sized.emplace_back(&arrays[i], &sizes[i]);
+            vlDvsDeriveSizes(sized);
             std::vector<std::vector<uint8_t>> datas(nArrays);
             std::vector<dvs_array_ref_t> arrayRefs(nArrays);
             for (size_t i = 0; i < nArrays && result == DVS_RANDOMIZE_OK; ++i) {
@@ -230,8 +261,12 @@ public:
                                               nullptr, seed);
             }
             if (result == DVS_RANDOMIZE_OK) {
-                for (size_t i = 0; i < nArrays; ++i) {
-                    arrays[i].write(arrays[i].queuep, datas[i].data(), sizes[i]);
+                // The outer size of a nested array first, as it resizes it
+                for (const bool outer : {true, false}) {
+                    for (size_t i = 0; i < nArrays; ++i) {
+                        if (arrays[i].outer != outer) continue;
+                        arrays[i].write(arrays[i].queuep, datas[i].data(), sizes[i]);
+                    }
                 }
             }
         }
@@ -248,10 +283,22 @@ public:
                                     " randomize() call at "
                                     + constraints[0]
                                     + ": an array size over 65535, arrays too large to"
-                                      " solve together, or more than 4096 objects";
+                                      " solve together, more than 4096 objects, or more"
+                                      " than 65535 stages of 'solve before'";
             VL_WARN_MT("", 0, "", msg.c_str());
             return false;
         }
+#ifdef DVS_HAS_SOLVE_BEFORE
+        if (result == DVS_RANDOMIZE_ORDER_CYCLE) {
+            const std::string msg = "dv-solve could not solve the constraints of the"
+                                    " randomize() call at "
+                                    + constraints[0]
+                                    + ": 'solve before' orders the elements of arrays in a"
+                                      " circle at these sizes";
+            VL_WARN_MT("", 0, "", msg.c_str());
+            return false;
+        }
+#endif
         if (result != DVS_RANDOMIZE_UNSAT) {
             const std::string msg = "dv-solve could not solve the constraints of the"
                                     " randomize() call at "
@@ -360,9 +407,11 @@ bool VlDvsParts::add(const void* objp, const CData* imagep, size_t size, const I
             nPassed += nArgs;
         }
     }
+    // Slot arrays and import arrays are passed no argument
     size_t nSlotArrays = 0;
     for (uint32_t i = 0; i < dvs_handle_n_arrays(handle.m_handlep); ++i) {
-        nSlotArrays += dvs_handle_array_slot(handle.m_handlep, i) != DVS_NO_SLOT;
+        nSlotArrays += dvs_handle_array_slot(handle.m_handlep, i) != DVS_NO_SLOT
+                       || vlDvsArrayImport(handle.m_handlep, i);
     }
     if (VL_UNLIKELY(nPassed != nVarps
                     || dvs_handle_n_arrays(handle.m_handlep) != nArrays + nSlotArrays
@@ -385,7 +434,8 @@ bool VlDvsParts::solve(VlRNG& rng) {
     std::vector<std::vector<dvs_slot_t>> slots(nParts);
     std::deque<std::vector<dvs_slot_t>> elems;  // Of each slot array
     std::vector<std::vector<dvs_array_ref_t>> arrayRefs(nParts);
-    // Of each problem array: its argument, or for a slot array nullptr and its slot
+    // Of each problem array: its argument, or for a slot array nullptr and its slot, or for an
+    // import array neither (its ref is {nullptr, 0}: dv-solve reads the exporter's)
     std::vector<std::vector<std::pair<const VlDvsArray*, const VlDvsSlot*>>> arrayArgs(nParts);
     std::vector<std::pair<const std::string*, size_t>> constraints;
     bool hasArrays = false;
@@ -416,6 +466,11 @@ bool VlDvsParts::solve(VlRNG& rng) {
         dvs_handle_t* const handlep = part.handlep->m_handlep;
         auto argIt = part.arrays.begin();
         for (uint32_t a = 0; a < dvs_handle_n_arrays(handlep); ++a) {
+            if (vlDvsArrayImport(handlep, a)) {
+                arrayRefs[i].push_back({nullptr, 0, 0});
+                arrayArgs[i].emplace_back(nullptr, nullptr);
+                continue;
+            }
             const uint32_t k = dvs_handle_array_slot(handlep, a);
             const VlDvsArray* const arrayp = k == DVS_NO_SLOT ? &*argIt++ : nullptr;
             const VlDvsSlot* const slotp = arrayp ? nullptr : &part.slots[k];
@@ -454,6 +509,13 @@ bool VlDvsParts::solve(VlRNG& rng) {
             }
         }
     }
+    for (size_t i = 0; i < nParts; ++i) {
+        std::vector<std::pair<const VlDvsArray*, uint32_t*>> sized;
+        for (size_t j = 0; j < arrayArgs[i].size(); ++j) {
+            sized.emplace_back(arrayArgs[i][j].first, &arrayRefs[i][j].n_elems);
+        }
+        vlDvsDeriveSizes(sized);
+    }
     std::vector<std::vector<std::vector<uint8_t>>> datas(nParts);
     for (size_t i = 0; i < nParts && result == DVS_RANDOMIZE_OK; ++i) {
         for (size_t j = 0; j < arrayArgs[i].size(); ++j) {
@@ -467,12 +529,20 @@ bool VlDvsParts::solve(VlRNG& rng) {
     if (result == DVS_RANDOMIZE_OK) result = dvs_randomize_parts(&parts[0], seed);
     if (result == DVS_RANDOMIZE_OK) {
         for (size_t i = 0; i < nParts; ++i) {
+            // The outer size of a nested array first, as it resizes it
+            for (size_t j = 0; j < arrayArgs[i].size(); ++j) {
+                const VlDvsArray* const arrayp = arrayArgs[i][j].first;
+                if (arrayp && arrayp->outer) {
+                    arrayp->write(arrayp->queuep, datas[i][j].data(), arrayRefs[i][j].n_elems);
+                }
+            }
             for (size_t j = 0; j < arrayArgs[i].size(); ++j) {
                 const VlDvsArray* const arrayp = arrayArgs[i][j].first;
                 const VlDvsSlot* const slotp = arrayArgs[i][j].second;
+                if (arrayp && arrayp->outer) continue;
                 if (arrayp) {
                     arrayp->write(arrayp->queuep, datas[i][j].data(), arrayRefs[i][j].n_elems);
-                } else if (arrayRefs[i][j].n_elems != slotp->size(slotp->queuep)) {
+                } else if (slotp && arrayRefs[i][j].n_elems != slotp->size(slotp->queuep)) {
                     // Resized at the back, new handles null (IEEE 1800-2023 7.5.1, 7.10)
                     slotp->resize(slotp->queuep, arrayRefs[i][j].n_elems);
                 }

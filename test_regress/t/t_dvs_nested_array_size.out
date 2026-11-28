@@ -1,0 +1,14 @@
+%Warning-CONSTRAINTIGN: t/t_dvs_nested_array_size.v:19:10: Unsupported: randomizing this expression, treating as state
+   19 |     q[1].size() < 5;
+      |          ^~~~
+                        ... For warning description see https://verilator.org/warn/CONSTRAINTIGN?v=latest
+                        ... Use "/* verilator lint_off CONSTRAINTIGN */" and lint_on around source to disable this message.
+%Warning-CONSTRAINTIGN: t/t_dvs_nested_array_size.v:20:15: Unsupported: randomizing this expression, treating as state
+   20 |     x == q[0].size() + q[1].size();
+      |               ^~~~
+%Warning-CONSTRAINTIGN: t/t_dvs_nested_array_size.v:20:29: Unsupported: randomizing this expression, treating as state
+   20 |     x == q[0].size() + q[1].size();
+      |                             ^~~~
+%Warning-CONSTRAINTIGN: t/t_dvs_nested_array_size.v:21:30: Unsupported: randomizing this expression, treating as state
+   21 |     foreach (q[i]) q[i][q[i].size() - 1] == 7;
+      |                              ^~~~
