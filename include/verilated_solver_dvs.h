@@ -214,8 +214,101 @@ struct VlDvsVars<VlQueue<T_Elem, N_MaxSize>> final {
         *arrayr++ = VlDvsArray{&var, sizeof(T_Elem), size, read, write};
     }
 };
+/// The key of the element at 'ordinal' (in key order) of an associative array, as the
+/// solver reads it: an integral key of at most 64 bits is itself; any other (a string, a
+/// value wider than 64 bits) is its ordinal, as a constraint reads one only to select an
+/// element (vlDvsOrdinal)
+template <typename T_Key>
+struct VlDvsKey final {
+    using type = T_Key;
+    static type get(const T_Key& key, std::size_t) { return key; }
+};
+template <>
+struct VlDvsKey<std::string> final {
+    using type = IData;
+    static type get(const std::string&, std::size_t ordinal) {
+        return static_cast<IData>(ordinal);
+    }
+};
+template <std::size_t N_Words>
+struct VlDvsKey<VlWide<N_Words>> final {
+    using type = IData;
+    static type get(const VlWide<N_Words>&, std::size_t ordinal) {
+        return static_cast<IData>(ordinal);
+    }
+};
+
+/// The elements of a value that are not arrays (its leaves), in storage and key order:
+/// through fixed-size unpacked arrays and associative arrays (an associative array of them,
+/// or of unpacked structs, is a problem array of its leaves, and one of their ordinals)
+template <typename T_Value>
+struct VlDvsFlat final {
+    using Leaf = T_Value;
+    static std::size_t count(const T_Value&) { return 1; }
+    template <typename T_Func>
+    static void each(const T_Value& value, T_Func& func) {
+        func(const_cast<T_Value&>(value));  // The value itself is not const
+    }
+    // The ordinal of the leaf the keys select, added to ordinalr: true if it is the leaf
+    static bool ordinal(const T_Value&, std::size_t&) { return true; }
+};
+template <typename T_Elem, std::size_t N_Depth>
+struct VlDvsFlat<VlUnpacked<T_Elem, N_Depth>> final {
+    using Value = VlUnpacked<T_Elem, N_Depth>;
+    using Leaf = typename VlDvsFlat<T_Elem>::Leaf;
+    static std::size_t count(const Value& value) {
+        std::size_t total = 0;
+        for (std::size_t i = 0; i < N_Depth; ++i) total += VlDvsFlat<T_Elem>::count(value[i]);
+        return total;
+    }
+    template <typename T_Func>
+    static void each(const Value& value, T_Func& func) {
+        for (std::size_t i = 0; i < N_Depth; ++i) VlDvsFlat<T_Elem>::each(value[i], func);
+    }
+    template <typename T_Index, typename... T_Keys>
+    static bool ordinal(const Value& value, std::size_t& ordinalr, const T_Index& index,
+                        const T_Keys&... keys) {
+        const uint64_t at = static_cast<uint64_t>(index);
+        if (at >= N_Depth) return false;
+        for (std::size_t i = 0; i < at; ++i) ordinalr += VlDvsFlat<T_Elem>::count(value[i]);
+        return VlDvsFlat<T_Elem>::ordinal(value[at], ordinalr, keys...);
+    }
+};
+template <typename T_Key, typename T_Value>
+struct VlDvsFlat<VlAssocArray<T_Key, T_Value>> final {
+    using Value = VlAssocArray<T_Key, T_Value>;
+    using Leaf = typename VlDvsFlat<T_Value>::Leaf;
+    static std::size_t count(const Value& value) {
+        std::size_t total = 0;
+        for (const auto& it : value) total += VlDvsFlat<T_Value>::count(it.second);
+        return total;
+    }
+    template <typename T_Func>
+    static void each(const Value& value, T_Func& func) {
+        for (const auto& it : value) VlDvsFlat<T_Value>::each(it.second, func);
+    }
+    template <typename T_Index, typename... T_Keys>
+    static bool ordinal(const Value& value, std::size_t& ordinalr, const T_Index& key,
+                        const T_Keys&... keys) {
+        for (const auto& it : value) {
+            if (it.first == key) return VlDvsFlat<T_Value>::ordinal(it.second, ordinalr, keys...);
+            ordinalr += VlDvsFlat<T_Value>::count(it.second);
+        }
+        return false;
+    }
+};
+/// The ordinal of the leaf of an associative array 'value' that 'keys' select (its keys, and
+/// indices of fixed-size unpacked arrays, outermost first; VlDvsFlat), or ~0 if there is
+/// none: what a constraint reads as the key of an element (VlDvsKey, VlDvsOrdinals)
+template <typename T_Value, typename... T_Keys>
+IData vlDvsOrdinal(const T_Value& value, const T_Keys&... keys) {
+    std::size_t ordinal = 0;
+    if (!VlDvsFlat<T_Value>::ordinal(value, ordinal, keys...)) return ~IData{0};
+    return static_cast<IData>(ordinal);
+}
+
 /// An associative array is two problem arrays: its elements in key order, and (read only)
-/// their keys
+/// their keys (VlDvsKey)
 template <typename T_Key, typename T_Value>
 struct VlDvsVars<VlAssocArray<T_Key, T_Value>> final {
     using Assoc = VlAssocArray<T_Key, T_Value>;
@@ -232,11 +325,13 @@ struct VlDvsVars<VlAssocArray<T_Key, T_Value>> final {
             static_cast<T_Value*>(datap)[i++] = it.second;
         }
     }
+    using Key = typename VlDvsKey<T_Key>::type;
     static void readKeys(void* assocp, void* datap, std::size_t n) {
         std::size_t i = 0;
         for (const auto& it : *static_cast<const Assoc*>(assocp)) {
             if (i == n) break;
-            static_cast<T_Key*>(datap)[i++] = it.first;
+            static_cast<Key*>(datap)[i] = VlDvsKey<T_Key>::get(it.first, i);
+            ++i;
         }
     }
     // Its size is not random: the elements are written in place
@@ -251,7 +346,85 @@ struct VlDvsVars<VlAssocArray<T_Key, T_Value>> final {
     static void writeKeys(void*, const void*, std::size_t) {}
     static void addrs(Assoc& var, void**&, VlDvsArray*& arrayr, VlDvsSlot*&) {
         *arrayr++ = VlDvsArray{&var, sizeof(T_Value), size, read, write};
-        *arrayr++ = VlDvsArray{&var, sizeof(T_Key), size, readKeys, writeKeys};
+        *arrayr++ = VlDvsArray{&var, sizeof(Key), size, readKeys, writeKeys};
+    }
+};
+/// The leaves of an associative array of fixed-size unpacked arrays, associative arrays or
+/// unpacked structs (VlDvsFlat), read and written through 'get' (Leaf& -> leaf or member&):
+/// a problem array; and the ordinals of its leaves (VlDvsOrdinals), passed after the arrays
+/// of its leaves
+template <typename T_Assoc, typename T_Get>
+struct VlDvsLeaves final {
+    T_Assoc& assoc;
+    T_Get get;
+};
+template <typename T_Assoc, typename T_Get>
+VlDvsLeaves<T_Assoc, T_Get> vlDvsLeaves(T_Assoc& assoc, T_Get get) {
+    return {assoc, get};
+}
+template <typename T_Assoc, typename T_Get>
+struct VlDvsVars<VlDvsLeaves<T_Assoc, T_Get>> final {
+    // As VlDvsField: the array is the associative array, the accessor a static copy
+    using Leaves = VlDvsLeaves<T_Assoc, T_Get>;
+    using Flat = VlDvsFlat<T_Assoc>;
+    using Member = typename std::decay<decltype(std::declval<T_Get>()(
+        std::declval<typename Flat::Leaf&>()))>::type;
+    static_assert(std::is_empty<T_Get>::value, "VlDvsLeaves accessor has no captures");
+    static constexpr std::size_t count = 0;
+    static constexpr std::size_t arrays = 1;
+    static constexpr std::size_t slots = 0;
+    static T_Get& get(const T_Get* initp = nullptr) {
+        static T_Get s_get{*initp};  // Initialized by addrs, before any read or write
+        return s_get;
+    }
+    static std::size_t size(const void* assocp) {
+        return Flat::count(*static_cast<const T_Assoc*>(assocp));
+    }
+    static void read(void* assocp, void* datap, std::size_t n) {
+        std::size_t i = 0;
+        auto func = [&](typename Flat::Leaf& leaf) {
+            if (i < n) static_cast<Member*>(datap)[i++] = get()(leaf);
+        };
+        Flat::each(*static_cast<const T_Assoc*>(assocp), func);
+    }
+    // Its size is not random: the leaves are written in place
+    static void write(void* assocp, const void* datap, std::size_t n) {
+        std::size_t i = 0;
+        auto func = [&](typename Flat::Leaf& leaf) {
+            if (i < n) get()(leaf) = static_cast<const Member*>(datap)[i++];
+        };
+        Flat::each(*static_cast<const T_Assoc*>(assocp), func);
+    }
+    static void addrs(Leaves& var, void**&, VlDvsArray*& arrayr, VlDvsSlot*&) {
+        get(&var.get);
+        *arrayr++ = VlDvsArray{&var.assoc, sizeof(Member), size, read, write};
+    }
+};
+/// The ordinals of the leaves of an associative array (VlDvsLeaves): their keys, read only
+template <typename T_Assoc>
+struct VlDvsOrdinals final {
+    T_Assoc& assoc;
+};
+template <typename T_Assoc>
+VlDvsOrdinals<T_Assoc> vlDvsOrdinals(T_Assoc& assoc) {
+    return {assoc};
+}
+template <typename T_Assoc>
+struct VlDvsVars<VlDvsOrdinals<T_Assoc>> final {
+    static constexpr std::size_t count = 0;
+    static constexpr std::size_t arrays = 1;
+    static constexpr std::size_t slots = 0;
+    static std::size_t size(const void* assocp) {
+        return VlDvsFlat<T_Assoc>::count(*static_cast<const T_Assoc*>(assocp));
+    }
+    static void read(void* assocp, void* datap, std::size_t n) {
+        const std::size_t leaves = std::min(n, size(assocp));
+        for (std::size_t i = 0; i < leaves; ++i)
+            static_cast<IData*>(datap)[i] = static_cast<IData>(i);
+    }
+    static void write(void*, const void*, std::size_t) {}
+    static void addrs(VlDvsOrdinals<T_Assoc>& var, void**&, VlDvsArray*& arrayr, VlDvsSlot*&) {
+        *arrayr++ = VlDvsArray{&var.assoc, sizeof(IData), size, read, write};
     }
 };
 /// A member of the elements of a dynamic array or queue of unpacked structs, read and written

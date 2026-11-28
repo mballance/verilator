@@ -49,6 +49,8 @@ struct DvsSite final {
     // A std::randomize() with {...} site, of no class (classp is nullptr): the module's
     // generator, which seeds the solve. Its random variables are the arguments.
     AstVar* stdrandp = nullptr;
+    // The static rand_mode() array of classp (RandModeVars::staticRandModeVarp), if any
+    AstVar* staticRandModeVarp = nullptr;
 
     bool hasItems() const {
         for (const Block& block : blocks) {
@@ -79,6 +81,20 @@ const AstStructDType* dvsUnpackedStructp(const AstNodeDType* dtypep) VL_MT_DISAB
 // members of at most 64 bits; empty if not an unpacked struct
 std::vector<const AstMemberDType*> dvsStructFields(const AstNodeDType* dtypep,
                                                    bool rand) VL_MT_DISABLED;
+
+// The leaves of dtypep, an associative array: its elements, or theirs through associative
+// and fixed-size unpacked arrays (VlDvsFlat in verilated_solver_dvs.h)
+const AstNodeDType* dvsAssocLeafDTypep(const AstNodeDType* dtypep) VL_MT_DISABLED;
+
+// True if dtypep is an associative array of associative arrays, fixed-size unpacked arrays or
+// unpacked structs: a problem array of its leaves per rand member (VlDvsLeaves), and one of
+// their ordinals (VlDvsOrdinals); an element is selected by all its keys and indices
+bool dvsAssocLeaves(const AstNodeDType* dtypep) VL_MT_DISABLED;
+
+// True if dtypep is an associative array whose keys the solver reads as their ordinals: of
+// leaves (dvsAssocLeaves), or of keys that are strings or wider than 64 bits (VlDvsKey); a
+// key is read only to select an element, not as a value
+bool dvsAssocOrdinalKeys(const AstNodeDType* dtypep) VL_MT_DISABLED;
 
 // True if the builder can map nodep, a constraint expression, to a dv-solve operator
 bool dvsIsMappable(const AstNodeExpr* nodep) VL_MT_DISABLED;

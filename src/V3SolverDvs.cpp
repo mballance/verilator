@@ -121,6 +121,7 @@ private:
     // derived class replacing that of the same name of its base (IEEE 1800-2023 18.5.2)
     DvsSite classSite(AstClass* classp, FileLine* flp, bool checkOnly) const {
         DvsSite site{classp, flp, {}, checkOnly};
+        site.staticRandModeVarp = m_modeVars.staticRandModeVarp(classp);
         std::map<std::string, const AstConstraint*> blocks;  // The block of each name
         classp->foreachMember([&](AstClass*, AstConstraint* constrp) {
             blocks[constrp->name()] = constrp;  // A base class's first
@@ -314,6 +315,7 @@ private:
             }
         });
         DvsSite site{classp, flp, {{itemsp, nullptr, 0}}, false};
+        site.staticRandModeVarp = m_modeVars.staticRandModeVarp(classp);
         site.part = true;
         site.inlinePart = true;
         AstNodeExpr* const sitePartp = dvsNewPartCallp(site, funcp, false);
@@ -322,6 +324,89 @@ private:
             return new AstConst{flp, AstConst::BitFalseErroring{}};
         }
         return newPartsSolvep(flp, classp, funcp, taskp, sitePartp);
+    }
+    // Whether an inline site on an object of classp is solved by a virtual method of its
+    // actual class (newVirtualSiteResultp): no class it may be has slots, so the problem of
+    // that class's constraint blocks and the inline constraints is solved alone
+    bool hasVirtualSite(AstClass* classp) {
+        if (!dvsSlots(classp).empty()) return false;
+        bool slots = false;
+        v3Global.rootp()->foreach([&](const AstClass* derivedp) {
+            if (AstClass::isClassExtendedFrom(derivedp, classp) && !dvsSlots(derivedp).empty()) {
+                slots = true;
+            }
+        });
+        return !slots;
+    }
+    // Solver result of an inline site on an object of classp, a class that a class with
+    // constraints extends, adding its statements to funcp: a call of a virtual method of
+    // the object, which classp and each class extending it define, solving the constraint
+    // blocks of its class and the inline constraints itemsp. The method takes the arguments
+    // of funcp, the caller's variables the inline constraints read.
+    AstNodeExpr* newVirtualSiteResultp(FileLine* flp, AstClass* classp, AstFunc* funcp,
+                                       AstNode* itemsp) {
+        const std::string name = "__Vdvs_" + funcp->name();
+        std::vector<AstVar*> argps;  // The arguments of funcp
+        for (AstNode* declp = funcp->declsp(); declp; declp = declp->nextp()) {
+            AstVar* const varp = VN_CAST(declp, Var);
+            if (varp && varp->isIO() && varp != funcp->fvarp()) argps.push_back(varp);
+        }
+        std::vector<AstClass*> classps{classp};
+        v3Global.rootp()->foreach([&](AstClass* derivedp) {
+            if (derivedp != classp && AstClass::isClassExtendedFrom(derivedp, classp)) {
+                classps.push_back(derivedp);
+            }
+        });
+        AstFunc* basep = nullptr;
+        bool supported = true;
+        for (AstClass* const ownerp : classps) {
+            AstFunc* const methodp = new AstFunc{flp, name, funcp->fvarp()->dtypep()};
+            methodp->fileline()->warnOff(V3ErrorCode::NORETURN, true);
+            methodp->classMethod(true);
+            methodp->isVirtual(true);
+            // Its own copy of each argument, which its copy of the items reads
+            std::map<const AstVar*, AstVar*> copies;
+            for (AstVar* const argp : argps) {
+                AstVar* const copyp = argp->cloneTree(false);
+                copies.emplace(argp, copyp);
+                methodp->addDeclsp(copyp);
+            }
+            AstNode* const copyItemsp = itemsp->cloneTree(true);
+            for (AstNode* itemp = copyItemsp; itemp; itemp = itemp->nextp()) {
+                itemp->foreach([&](AstNodeVarRef* refp) {
+                    const auto it = copies.find(refp->varp());
+                    if (it != copies.end()) refp->varp(it->second);
+                });
+            }
+            ownerp->addMembersp(methodp);
+            m_memberMap.insert(ownerp, methodp);
+            DvsSite site = classSite(ownerp, flp, false);
+            site.blocks.push_back({copyItemsp, nullptr, 0});
+            AstNodeExpr* const resultp = dvsNewSolveCallp(site, methodp, false);
+            methodp->addStmtsp(new AstAssign{
+                flp, new AstVarRef{flp, methodp->fvarp(), VAccess::WRITE},
+                resultp ? resultp : new AstConst{flp, AstConst::BitFalseErroring{}}});
+            pushDeletep(copyItemsp);
+            if (ownerp == classp) basep = methodp;
+            // Reported once: the site fails
+            if (!resultp) {
+                supported = false;
+                break;
+            }
+        }
+        if (!supported) return new AstConst{flp, AstConst::BitFalseErroring{}};
+        AstArg* argsp = nullptr;
+        for (AstVar* const argp : argps) {
+            argsp = AstNode::addNext(argsp,
+                                     new AstArg{flp, "", new AstVarRef{flp, argp, VAccess::READ}});
+        }
+        AstClassRefDType* const refDTypep = new AstClassRefDType{flp, classp, nullptr};
+        v3Global.rootp()->typeTablep()->addTypesp(refDTypep);
+        AstMethodCall* const callp
+            = new AstMethodCall{flp, new AstThisRef{flp, refDTypep}, name, argsp};
+        callp->taskp(basep);
+        callp->dtypeFrom(basep);
+        return callp;
     }
     // Solver result of the site
     static AstNodeExpr* newResultp(const DvsSite& site, AstNodeFTask* funcp, bool ownVars) {
@@ -626,7 +711,9 @@ public:
         }
         FileLine* const flp = nodep->fileline();
         AstNodeExpr* resultp;
-        if (hasSitePart(classp)) {
+        if (hasSitePart(classp) && hasVirtualSite(classp)) {
+            resultp = newVirtualSiteResultp(flp, classp, randomizeFuncp, capturedTreep);
+        } else if (hasSitePart(classp)) {
             resultp = newSitePartResultp(flp, classp, randomizeFuncp, capturedTreep);
         } else {
             DvsSite site = classSite(classp, flp, false);

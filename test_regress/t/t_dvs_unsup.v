@@ -86,8 +86,9 @@ class ArrayRange;
 endclass
 
 class ArrayWhole;
-  rand bit [7:0] a[2];
-  rand bit [7:0] b[2];
+  typedef struct {rand bit [7:0] f;} elem_t;
+  rand elem_t a[2];
+  rand elem_t b[2];
   constraint c {a == b;}
 endclass
 
@@ -251,7 +252,7 @@ endclass
 
 class AssocWideKey;
   rand bit [7:0] a[bit [64:0]];
-  constraint c {foreach (a[k]) a[k] < 8'd10;}
+  constraint c {foreach (a[k]) a[k] < k[7:0];}
 endclass
 
 class VarSelect;
@@ -306,7 +307,10 @@ class AssocUnsup;
   rand bit [7:0] v[int];
   bit [7:0] w[int];
   rand int k;
-  constraint c_s {foreach (s[i]) s[i] < 10;}
+  rand bit [7:0] t[string];
+  rand bit [7:0] n[string][int];
+  constraint c_s {foreach (s[i]) t[i] < s[i];}
+  constraint c_n {n["a"] == n["b"];}
   constraint c_k {
     v[k] == 1;
     w[k] == 1;

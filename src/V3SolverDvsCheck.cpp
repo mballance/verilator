@@ -79,7 +79,9 @@
 #include "V3SolverDvs.h"
 #include "V3SolverDvsBuild.h"
 
+#include <map>
 #include <set>
+#include <vector>
 
 namespace {
 
@@ -109,6 +111,10 @@ class DvsCheckVisitor final : public VNVisitorConst {
     bool m_soft = false;  // In a 'soft foreach'
     bool m_foreach = false;  // In a 'foreach'
     std::set<const AstVar*> m_loopVars;  // Loop variables of 'foreach' over dynamic arrays
+    // The variable each loop variable iterates, if its 'foreach' is over one, else nullptr
+    std::map<const AstVar*, const AstVar*> m_loopFroms;
+    // Loop variables that are keys the solver reads as ordinals (dvsAssocOrdinalKeys)
+    std::set<const AstVar*> m_ordinalKeys;
     uint32_t m_levels = 0;  // Loop levels over dynamic arrays bound
     bool m_slotForeach = false;  // In a 'foreach' over an array of class handles
     bool m_dynItem = false;  // In the 'with' of a reduction over a dynamic array
@@ -228,6 +234,9 @@ class DvsCheckVisitor final : public VNVisitorConst {
         if (!whole && isDynArray(nodep->dtypep())) {
             unsupported(nodep, "dynamic array or queue as a whole in a constraint");
         }
+        if (whole && !words && dvsAssocLeaves(nodep->dtypep())) {
+            unsupported(nodep, "associative array of arrays or unpacked structs as a whole");
+        }
         if (!words && elementWidth(nodep) > VL_QUADSIZE) {
             unsupportedWideRead(nodep, "random variable wider than 64 bits");
         }
@@ -242,6 +251,122 @@ class DvsCheckVisitor final : public VNVisitorConst {
             return;
         }
         checkRandVar(refp, refp->varp());
+    }
+    // The key of a 'foreach' over an associative array whose keys the solver reads as their
+    // ordinals (dvsAssocOrdinalKeys), read other than to select the element of the loop
+    void unsupportedOrdinalKey(const AstVarRef* refp) {
+        unsupported(refp, "key of a 'foreach' over an associative array of arrays or unpacked"
+                          " structs, or with keys that are strings or wider than 64 bits, other"
+                          " than to select the element of the loop");
+    }
+    // If nodep selects an element of an associative array, or a member or element of one
+    // (V3SolverDvsBuild assocPath()): that associative array select
+    static const AstAssocSel* assocPath(const AstNode* nodep) {
+        while (true) {
+            if (const AstAssocSel* const selp = VN_CAST(nodep, AssocSel)) return selp;
+            if (const AstArraySel* const selp = VN_CAST(nodep, ArraySel)) {
+                nodep = selp->fromp();
+            } else if (const AstStructSel* const selp = VN_CAST(nodep, StructSel)) {
+                nodep = selp->fromp();
+            } else {
+                return nullptr;
+            }
+        }
+    }
+    // nodep, an element of an associative array (assocPath), or a member of one of unpacked
+    // structs, or a leaf of one of leaves (dvsAssocLeaves), or a member of one: of a variable
+    // of this object, random (or not, in a 'foreach' over it), at keys and indices read
+    // before the call, or at the key of a 'foreach' over it (V3SolverDvsBuild assocElem())
+    void checkAssocPath(const AstNodeExpr* nodep) {
+        const AstStructSel* const memberSelp = VN_CAST(nodep, StructSel);
+        const AstNodeExpr* const selectedp = memberSelp ? memberSelp->fromp() : nodep;
+        std::vector<const AstNodeExpr*> keys;  // Keys and indices, the array's first
+        const AstNodeExpr* arrayp = selectedp;
+        while (true) {
+            if (const AstAssocSel* const selp = VN_CAST(arrayp, AssocSel)) {
+                keys.insert(keys.begin(), selp->bitp());
+                arrayp = selp->fromp();
+            } else if (const AstArraySel* const selp = VN_CAST(arrayp, ArraySel)) {
+                keys.insert(keys.begin(), selp->bitp());
+                arrayp = selp->fromp();
+            } else {
+                break;
+            }
+        }
+        const AstVarRef* const refp = VN_CAST(arrayp, VarRef);
+        const bool rand = refp && refp->varp()->rand().isRandomizable();
+        if (!refp || !VN_IS(refp->dtypep()->skipRefp(), AssocArrayDType)) {
+            unsupported(nodep, "associative array that is not a random variable of this"
+                               " object");
+            return;
+        }
+        const AstNodeDType* const selectedDTypep = selectedp->dtypep()->skipRefp();
+        if (VN_IS(selectedDTypep, AssocArrayDType) || VN_IS(selectedDTypep, UnpackArrayDType)
+            || (!memberSelp && dvsUnpackedStructp(selectedDTypep))) {
+            unsupported(nodep, "element of an associative array of arrays or unpacked structs"
+                               " as a whole");
+            return;
+        }
+        if (memberSelp) {
+            bool isField = false;
+            for (const AstMemberDType* const memberp : dvsStructFields(selectedDTypep, rand)) {
+                isField = isField || memberp->name() == memberSelp->name();
+            }
+            if (!isField) {
+                unsupported(nodep, "member of an element of an associative array of unpacked"
+                                   " structs other than a rand one, or an integral one if not"
+                                   " random");
+                return;
+            }
+        }
+        const bool ordinal = dvsAssocOrdinalKeys(refp->dtypep());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const AstNodeExpr* const keyp = keys[i];
+            const AstVarRef* const keyRefp = VN_CAST(keyp, VarRef);
+            if (keyRefp && keys.size() == 1 && m_loopVars.count(keyRefp->varp())
+                && m_loopFroms[keyRefp->varp()] == refp->varp()) {
+                continue;  // The key of a 'foreach' over the array: the element of the loop
+            }
+            if (keyp->user1()) {
+                unsupported(keyp, "associative array key that depends on a random variable");
+                return;
+            }
+            if (ordinal && readsLoopIndex(keyp)) {
+                unsupported(keyp, "key or index of an associative array of arrays or unpacked"
+                                  " structs, or with keys that are strings or wider than 64"
+                                  " bits, at the index of a 'foreach' over another array");
+                return;
+            }
+            // Of ordinal keys, read only to select an element (vlDvsOrdinal)
+            if (!ordinal) iterateConst(const_cast<AstNodeExpr*>(keyp));
+        }
+        if (rand) checkRandVar(refp, refp->varp());
+    }
+    // '==' or '!=' of fixed-size unpacked arrays (V3SolverDvsBuild arrayEqual())
+    static bool isArrayCompare(const AstNode* nodep) {
+        return (VN_IS(nodep, Eq) || VN_IS(nodep, EqCase) || VN_IS(nodep, Neq)
+                || VN_IS(nodep, NeqCase))
+               && VN_IS(VN_AS(nodep, NodeBiop)->lhsp()->dtypep()->skipRefp(), UnpackArrayDType);
+    }
+    // Each operand, an unpacked array of integral elements: random, or read before the call
+    void checkArrayCompare(const AstNodeBiop* nodep) {
+        for (const AstNodeExpr* sidep : {nodep->lhsp(), nodep->rhsp()}) {
+            const AstNodeDType* elemp = sidep->dtypep()->skipRefp();
+            while (const AstUnpackArrayDType* const adtypep = VN_CAST(elemp, UnpackArrayDType)) {
+                elemp = adtypep->subDTypep()->skipRefp();
+            }
+            if (!elemp->isIntegralOrPacked()) {
+                unsupported(sidep,
+                            "comparison of unpacked arrays of " + elemp->prettyDTypeNameQ());
+                return;
+            }
+            if (sidep->user1()) {
+                checkRandVarRef(sidep, "unpacked array comparison", true);
+            } else if (readsLoopIndex(sidep)) {
+                unsupported(sidep, "unpacked array that is not random at the index of a"
+                                   " 'foreach' over a dynamic array");
+            }
+        }
     }
     // A random variable or an element of a random array, alone; or an unpacked array of them
     // if whole
@@ -652,8 +777,12 @@ class DvsCheckVisitor final : public VNVisitorConst {
             m_soft = m_soft || nodep->isSoft();
             m_slotForeach = m_slotForeach || slots;
             m_loopVars.insert(varp);
+            m_loopFroms[varp] = refp ? refp->varp() : nullptr;
+            if (dvsAssocOrdinalKeys(fromp->dtypep())) m_ordinalKeys.insert(varp);
             iterateAndNextConstNull(nodep->bodyp());
             m_loopVars.erase(varp);
+            m_loopFroms.erase(varp);
+            m_ordinalKeys.erase(varp);
             return;
         }
         // Each loop variable iterates a dimension of a fixed-size array, or the bits of a
@@ -683,7 +812,15 @@ class DvsCheckVisitor final : public VNVisitorConst {
         }
         if (!nodep->user1() && readsLoopIndex(nodep)) {
             // Built over the loop index, of the operators dvsIsMappable() maps
-            if (VN_IS(nodep, VarRef) || VN_IS(nodep, LambdaArgRef)) return;
+            if (const AstVarRef* const refp = VN_CAST(nodep, VarRef)) {
+                if (m_ordinalKeys.count(refp->varp())) unsupportedOrdinalKey(refp);
+                return;
+            }
+            if (VN_IS(nodep, LambdaArgRef)) return;
+            if (assocPath(nodep)) {
+                checkAssocPath(nodep);
+                return;
+            }
             if (VN_IS(nodep, ArraySel)) {
                 unsupported(nodep, "element of a fixed-size array that is not random at the"
                                    " index of a 'foreach' over a dynamic array");
@@ -734,23 +871,16 @@ class DvsCheckVisitor final : public VNVisitorConst {
             }
             return;
         }
+        if (assocPath(nodep)) {
+            checkAssocPath(nodep);
+            return;
+        }
         if (VN_IS(nodep, VarRef) || VN_IS(nodep, ArraySel) || VN_IS(nodep, MemberRef)) {
             checkRandElement(nodep);
             return;
         }
-        if (AstAssocSel* const selp = VN_CAST(nodep, AssocSel)) {
-            // An element of a random associative array, at a key read before the call or the
-            // key of a 'foreach' over an associative array
-            const AstVarRef* const refp = VN_CAST(selp->fromp(), VarRef);
-            if (!refp || !refp->varp()->rand().isRandomizable()) {
-                unsupported(nodep, "associative array that is not a random variable of this"
-                                   " object");
-            } else if (selp->bitp()->user1()) {
-                unsupported(nodep, "associative array key that depends on a random variable");
-            } else {
-                checkRandVar(refp, refp->varp());
-                iterateConst(selp->bitp());
-            }
+        if (isArrayCompare(nodep)) {
+            checkArrayCompare(VN_AS(nodep, NodeBiop));
             return;
         }
         if (AstStructSel* const selp = VN_CAST(nodep, StructSel)) {
@@ -760,6 +890,16 @@ class DvsCheckVisitor final : public VNVisitorConst {
                 checkRandElement(selp);
             }
             return;
+        }
+        if (const AstCMethodHard* const callp = VN_CAST(nodep, CMethodHard)) {
+            if (callp->method() == VCMethod::ASSOC_SIZE) {
+                // Not random: read before the call (V3SolverDvsBuild expr())
+                if (readsLoopIndex(callp->fromp())) {
+                    unsupported(nodep, "size of an associative array at the index of a"
+                                       " 'foreach' over a dynamic array");
+                }
+                return;
+            }
         }
         if (!dvsIsMappable(nodep)) {
             unsupported(nodep, nodep->prettyOperatorName() + " on random variables");
