@@ -15,7 +15,7 @@
 class Unroll;
   rand bit [1:0] w[6];  // A 'dist' of several weights in the body
   rand bit [7:0] fa[6];  // Reads w at its loop variable, so unrolled with it
-  rand bit [7:0] f[3];  // Soft constraints, a priority per element
+  rand bit [7:0] f[2:0];  // Soft constraints over a descending range: from the left index
   rand bit [3:0] col[2][3];  // A dimension not iterated
   rand bit [3:0] p[3];  // 'unique' of elements
   rand bit [3:0] m[2][2];  // A random row

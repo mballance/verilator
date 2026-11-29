@@ -78,9 +78,11 @@
 // ((idx / stride) % size + low index); a leaf at the loop variables is the leaf
 // of the loop, one at other indices the leaf at that index (0 out of range, as
 // below; of several dimensions, each a constant or the loop variable of its
-// dimension). Its body has no soft constraint (each would have a priority of
-// its own), 'dist', 'unique', 'solve before' or function of bits, and reads the
-// loop variables only through operators and indices of such arrays. Not in the
+// dimension). Its body has no 'dist', 'unique', 'solve before' or function of
+// bits, nor a soft constraint where a dimension descends ('[3:0]': the 'foreach'
+// goes from the left index, dv-solve in storage order, and the order sets the
+// soft priorities, below), and reads the loop variables only through operators
+// and indices of such arrays. Not in the
 // part of a class, whose layout exports each leaf, nor for randomize(null) or a
 // site solved on the bit-blast engine.
 //
@@ -94,6 +96,14 @@
 // so does a bit past the end of a vector (11.5.1).
 // An index that is not a constant (random, or read before the call) selects
 // with a choice over the elements, 0 if none matches.
+//
+// Soft constraints are numbered in the order they are added, each later one
+// more important (IEEE 1800-2023 18.5.13.1). An unrolled 'foreach' goes from
+// the left index to the right one (12.7.3), so a later iteration's are later.
+// One in the body of a dv-solve foreach is one soft constraint of the body;
+// the problem then has dv-solve's soft-iter flag, with which each instance has
+// a priority of its own, in iteration order, at the place of the body's
+// numbers: the order of the 'foreach' unrolled.
 //
 // An array reduction (sum, product, and, or, xor) folds the elements of a
 // random array, or the 'with' expression built once per element, with 'item'
@@ -969,6 +979,15 @@ class DvsProblemBuilder final {
             dims.push_back(adtypep);
         }
         return dims;
+    }
+    // Whether each unpacked dimension of dtypep ascends ([0:3], as 'int a[4]'), so that a
+    // 'foreach' over all of them goes in storage order (IEEE 1800-2023 12.7.3: from the left
+    // index to the right one, the leftmost dimension outermost)
+    static bool ascendingDims(const AstNodeDType* dtypep) {
+        for (const AstUnpackArrayDType* const dimp : unpackedDims(dtypep)) {
+            if (dimp->declRange().left() > dimp->declRange().right()) return false;
+        }
+        return true;
     }
     // The leaves of an element of dimension dim of dims
     static uint32_t leafStride(const std::vector<const AstUnpackArrayDType*>& dims, size_t dim) {
@@ -3341,6 +3360,11 @@ class DvsProblemBuilder final {
                     // Added now, as it may be in the body of a dv-solve foreach
                     Value value = expr(cexprp->exprp());
                     if (!undisabled(cexprp->exprp(), value)) continue;
+#ifdef DVS_HAS_SOFT_ITER
+                    // In one, each instance has a priority of its own, in iteration order, so
+                    // as numbered here (later more important) it is the 'foreach' unrolled
+                    if (m_levels) dvs_builder_set_soft_iter(m_builderp);
+#endif
                     addConsMeta(dvs_builder_add_soft_constraint(m_builderp, guarded(guards, value),
                                                                 DVS_FIRST_SOFT - m_nSofts++),
                                 cexprp->fileline());
@@ -3448,9 +3472,13 @@ class DvsProblemBuilder final {
             addForeach(nodep, subp, elemp->nextp(), guards);
             return;
         }
-        for (int index = range.lo(); index <= range.hi(); ++index) {
+        // From the left index to the right one (IEEE 1800-2023 12.7.3), the order that gives
+        // the soft constraints of later iterations a higher priority (18.5.13.1)
+        const int step = range.left() <= range.right() ? 1 : -1;
+        for (int index = range.left();; index += step) {
             m_loopValues[varp] = index;
             addForeach(nodep, subp, elemp->nextp(), guards);
+            if (index == range.right()) break;
         }
         m_loopValues.erase(varp);
     }
@@ -3827,8 +3855,9 @@ public:
     // dimension, an unguarded 'unique' of it whole, or a 'solve before' of it whole or of a
     // leaf at constant indices. A leaf of one of several dimensions is at constant indices,
     // or each the loop variable of its dimension of a 'foreach' over it. The body of a
-    // 'foreach' over one has no soft constraint, 'dist', 'unique', 'solve before' or
-    // function of bits, and reads its loop variables only through operators and leaf indices.
+    // 'foreach' over one has no 'dist', 'unique', 'solve before' or function of bits, nor a
+    // soft constraint when a dimension of it descends, and reads its loop variables only
+    // through operators and leaf indices.
     class FixedScan final {
         const std::set<const AstVar*>& m_cands;  // The candidates
         std::set<const AstVar*> m_outs;  // Those found not expressed
@@ -3845,6 +3874,17 @@ public:
             return refp && m_cands.count(refp->varp()) ? refp->varp() : nullptr;
         }
         void outAround() { m_outs.insert(m_arrays.begin(), m_arrays.end()); }
+        // At a soft constraint: the arrays around that dv-solve would not iterate in the
+        // order of the 'foreach' (IEEE 1800-2023 12.7.3)
+        void outSoftAround() {
+#ifdef DVS_HAS_SOFT_ITER
+            for (const AstVar* const varp : m_arrays) {
+                if (!ascendingDims(varp->dtypep())) m_outs.insert(varp);
+            }
+#else
+            outAround();
+#endif
+        }
         // The candidates nodep reads, and those of the loop variables it reads
         void outAll(AstNode* nodep) {
             nodep->foreach([&](const AstVarRef* refp) {
@@ -4045,7 +4085,11 @@ public:
             const AstVar* arrayp = cand(fromp);
             if (!arrayp) expr(fromp, true);
             if (arrayp
-                && (m_soft || !all || varps.size() != unpackedDims(arrayp->dtypep()).size())) {
+                && (
+#ifndef DVS_HAS_SOFT_ITER
+                    m_soft ||
+#endif
+                    !all || varps.size() != unpackedDims(arrayp->dtypep()).size())) {
                 m_outs.insert(arrayp);
                 arrayp = nullptr;
             }
@@ -4068,14 +4112,19 @@ public:
         void items(AstNode* itemsp) {
             for (AstNode* itemp = itemsp; itemp; itemp = itemp->nextp()) {
                 if (AstConstraintExpr* const cexprp = VN_CAST(itemp, ConstraintExpr)) {
+                    // 'disable soft' of a whole array: a soft constraint is disabled when it
+                    // reads the variable (undisabled), folded or not
+                    if (cexprp->isDisableSoft() && VN_IS(cexprp->exprp(), VarRef)) continue;
                     if (cexprp->isDisableSoft()
                         || cexprp->exprp()->exists([](const AstDist*) { return true; })) {
                         outAround();
                         outAll(cexprp->exprp());
                         continue;
                     }
-                    // A soft constraint per element has a priority of its own
-                    if (cexprp->isSoft() || m_soft) outAround();
+                    // A soft constraint per element has a priority of its own: dv-solve
+                    // gives each instance one in iteration order (soft-iter), which is storage
+                    // order only where each dimension ascends
+                    if (cexprp->isSoft() || m_soft) outSoftAround();
                     expr(cexprp->exprp(), false);
                 } else if (AstConstraintIf* const ifp = VN_CAST(itemp, ConstraintIf)) {
                     expr(ifp->condp(), false);
