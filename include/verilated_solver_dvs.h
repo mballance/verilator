@@ -430,6 +430,44 @@ struct VlDvsVars<VlDvsOrdinals<T_Assoc>> final {
         *arrayr++ = VlDvsArray{&var.assoc, sizeof(IData), size, read, write};
     }
 };
+/// A fixed-size unpacked array (of any dimensions) of integral leaves as one problem array of
+/// its leaves, in storage order (VlDvsFlat): its size is not random, so it is written in place
+template <typename T_Value>
+struct VlDvsFixed final {
+    T_Value& value;
+};
+template <typename T_Value>
+VlDvsFixed<T_Value> vlDvsFixed(T_Value& value) {
+    return {value};
+}
+template <typename T_Value>
+struct VlDvsVars<VlDvsFixed<T_Value>> final {
+    using Flat = VlDvsFlat<T_Value>;
+    using Leaf = typename Flat::Leaf;
+    static constexpr std::size_t count = 0;
+    static constexpr std::size_t arrays = 1;
+    static constexpr std::size_t slots = 0;
+    static std::size_t size(const void* valuep) {
+        return Flat::count(*static_cast<const T_Value*>(valuep));
+    }
+    static void read(void* valuep, void* datap, std::size_t n) {
+        std::size_t i = 0;
+        auto func = [&](Leaf& leaf) {
+            if (i < n) static_cast<Leaf*>(datap)[i++] = leaf;
+        };
+        Flat::each(*static_cast<const T_Value*>(valuep), func);
+    }
+    static void write(void* valuep, const void* datap, std::size_t n) {
+        std::size_t i = 0;
+        auto func = [&](Leaf& leaf) {
+            if (i < n) leaf = static_cast<const Leaf*>(datap)[i++];
+        };
+        Flat::each(*static_cast<const T_Value*>(valuep), func);
+    }
+    static void addrs(VlDvsFixed<T_Value>& var, void**&, VlDvsArray*& arrayr, VlDvsSlot*&) {
+        *arrayr++ = VlDvsArray{&var.value, sizeof(Leaf), size, read, write};
+    }
+};
 /// A nested array (dynamic arrays, queues and fixed-size unpacked arrays of them): its leaves
 /// in row-major order. Its outer size may be solved before it is resized, so its first 'rows'
 /// rows are read: those past its size as a resize adds them.
