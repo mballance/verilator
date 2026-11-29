@@ -78,6 +78,8 @@ public:
     int width() const { return m_width; }
     int dimension() const { return m_dimension; }
     virtual void* datap(int /*idx*/) const { return m_datap; }
+    // The registered variable itself (for an array, the container)
+    const void* varDatap() const { return m_datap; }
     std::uint32_t randModeIdx() const { return m_randModeIdx; }
     bool randModeIdxNone() const { return randModeIdx() == std::numeric_limits<unsigned>::max(); }
     void set(const std::string& idx, const std::string& val) const;
@@ -493,13 +495,22 @@ public:
     void clear_var_disabled(const std::string& name) { m_disabledVars.erase(name); }
 
     // ---  write_var to register variables  ---
+    // True if 'name' is registered for the variable at 'datap'. A variable with a dynamic
+    // dimension is registered again in each randomize(). A shallow copy (IEEE 1800-2023
+    // 8.12) copies this table, still pointing at the original's variables, so the copy's
+    // registration must replace the entry, as __VupdateRandVars does for the others.
+    bool isRegistered(const std::string& name, const void* datap) const {
+        const auto it = m_vars.find(name);
+        return it != m_vars.end() && it->second->varDatap() == datap;
+    }
+
     // Register scalar variable (non-struct, basic type)
     template <typename T>
     typename std::enable_if<!VlContainsCustomStruct<T>::value && !IsVlUnpacked<T>::value,
                             void>::type
     write_var(T& var, int width, const std::string& name, int dimension,
               std::uint32_t randmodeIdx = std::numeric_limits<std::uint32_t>::max()) {
-        if (m_vars.find(name) != m_vars.end()) return;
+        if (isRegistered(name, &var)) return;
         // TODO: make_unique once VlRandomizer is per-instance not per-ref
         m_vars[name]
             = std::make_shared<const VlRandomVar>(name, width, &var, dimension, randmodeIdx);
@@ -518,7 +529,7 @@ public:
     typename std::enable_if<!VlContainsCustomStruct<T>::value, void>::type
     write_var(VlQueue<T, N_MaxSize>& var, int width, const char* name, int dimension,
               std::uint32_t randmodeIdx = std::numeric_limits<std::uint32_t>::max()) {
-        if (m_vars.find(name) == m_vars.end()) {
+        if (!isRegistered(name, &var)) {
             m_vars[name] = std::make_shared<const VlRandomArrayVarTemplate<VlQueue<T, N_MaxSize>>>(
                 name, width, &var, dimension, randmodeIdx);
         }
@@ -543,7 +554,7 @@ public:
     write_var(VlUnpacked<T, N_Depth>& var, uint32_t width, const std::string& name,
               uint32_t dimension,
               std::uint32_t randmodeIdx = std::numeric_limits<std::uint32_t>::max()) {
-        if (m_vars.find(name) == m_vars.end()) {
+        if (!isRegistered(name, &var)) {
             m_vars[name]
                 = std::make_shared<const VlRandomArrayVarTemplate<VlUnpacked<T, N_Depth>>>(
                     name, width, &var, dimension, randmodeIdx);
@@ -569,7 +580,7 @@ public:
     typename std::enable_if<!VlContainsCustomStruct<T_Value>::value, void>::type
     write_var(VlAssocArray<T_Key, T_Value>& var, int width, const char* name, int dimension,
               std::uint32_t randmodeIdx = std::numeric_limits<std::uint32_t>::max()) {
-        if (m_vars.find(name) == m_vars.end()) {
+        if (!isRegistered(name, &var)) {
             std::vector<size_t> keyWidths;
             VlRandomAssocKeyWidths<VlAssocArray<T_Key, T_Value>>::push(keyWidths);
             m_vars[name]
