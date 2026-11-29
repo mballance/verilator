@@ -612,12 +612,22 @@ class ConstraintExprVisitor final : public VNVisitor {
         // checks below recognize types spelled as `typedef <scalar> <name>[$]`.
         AstNodeDType* const arrDtp = arrayp->unlinkFrBack()->dtypep()->skipRefp();
         AstNodeExpr* selp = nullptr;
-        if (VN_IS(arrDtp, QueueDType) || VN_IS(arrDtp, DynArrayDType))
+        if (VN_IS(arrDtp, QueueDType) || VN_IS(arrDtp, DynArrayDType)) {
             selp = new AstCMethodHard{fl, arrayp, VCMethod::ARRAY_AT, idxp};
-        else if (VN_IS(arrDtp, UnpackArrayDType))
+        } else if (const AstUnpackArrayDType* const adtypep = VN_CAST(arrDtp, UnpackArrayDType)) {
+            // idxp is a loop variable of a 'foreach' over the array, an index of its range;
+            // the select is of the storage index, from the low one
+            if (const int lo = adtypep->declRange().lo()) {
+                AstConst* const lop = new AstConst{fl, AstConst::DTyped{}, idxp->dtypep()};
+                lop->num().setLong(static_cast<uint32_t>(lo));
+                AstNodeExpr* const subp = new AstSub{fl, idxp, lop};
+                subp->dtypeFrom(idxp);
+                idxp = subp;
+            }
             selp = new AstArraySel{fl, arrayp, idxp};
-        else if (VN_IS(arrDtp, AssocArrayDType))
+        } else if (VN_IS(arrDtp, AssocArrayDType)) {
             selp = new AstAssocSel{fl, arrayp, idxp};
+        }
         UASSERT_OBJ(selp, arrayp, "Selecting from non-array?");
         selp->dtypep(arrDtp->subDTypep());
         return selp;
@@ -862,6 +872,20 @@ class ConstraintExprVisitor final : public VNVisitor {
         return VN_AS(varp->user2p(), NodeModule);
     }
 
+    // Whether dtypep, or an unpacked array of it, is a dynamic array, queue or associative
+    // array at some dimension
+    static bool hasDynamicDim(const AstNodeDType* dtypep) {
+        while (true) {
+            dtypep = dtypep->skipRefp();
+            if (VN_IS(dtypep, DynArrayDType) || VN_IS(dtypep, QueueDType)
+                || VN_IS(dtypep, AssocArrayDType)) {
+                return true;
+            }
+            const AstUnpackArrayDType* const adtypep = VN_CAST(dtypep, UnpackArrayDType);
+            if (!adtypep) return false;
+            dtypep = adtypep->subDTypep();
+        }
+    }
     AstBegin* getInitp(AstVar* const varp, const bool memberrefOrStructSel,
                        AstNodeModule* const classp) const {
         if (m_inlineInitBlockp) return m_inlineInitBlockp;
@@ -1282,7 +1306,11 @@ class ConstraintExprVisitor final : public VNVisitor {
             }
 
             AstNodeModule* const classp = getLeftmostVarModulep(memberRefp, varp);
-            AstBegin* const initp = getInitp(varp, memberRefp || structSelOrCMeth, classp);
+            // A variable with a dynamic dimension is registered in randomize(), so its
+            // element table is recorded again at each call, after the code resized it: a
+            // fixed-size array of queues ('q[2:0][$]', selected by an ArraySel) as a queue is
+            AstBegin* const initp = getInitp(
+                varp, memberRefp || structSelOrCMeth || hasDynamicDim(varp->dtypep()), classp);
             if (m_nestedAccessp) {
                 AstStmtExpr* const writeVarStmtp = m_nestedAccessp->makeWriteVarStmt(varp, m_genp);
                 addRegistrationStmt(writeVarStmtp, initp);
@@ -2123,6 +2151,16 @@ class ConstraintExprVisitor final : public VNVisitor {
     void visit(AstConstraintForeach* nodep) override {
         // Convert to plain foreach
         FileLine* const fl = nodep->fileline();
+
+        // A 'foreach' over a solver-sized array iterates its elements after the resize
+        // (IEEE 1800-2023 18.5.8.1: the size is solved first), so its constraints are set
+        // up again in the second pass, even if they name no element (the header reads only
+        // its size), as 'soft x == i' does
+        if (const AstNodeVarRef* const refp = VN_CAST(nodep->headerp()->fromp(), NodeVarRef)) {
+            if (refp->varp()->user4p() && m_sizeConstrainedArraysp) {
+                m_sizeConstrainedArraysp->insert(refp->varp());
+            }
+        }
 
         if (!nodep->bodyp()) {
             nodep->unlinkFrBack();

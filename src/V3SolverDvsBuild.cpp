@@ -453,9 +453,12 @@ class DvsProblemBuilder final {
     // In a reduction over one of m_fixeds: 'item.index' has its own signedness, as the
     // constant of the unrolled form has
     bool m_itemFixed = false;
-    // In a reduction over one of m_fixeds that descends: its last index from the low one, as
-    // 'item.index' is the index from the low one, the leaves from its end (fixedDescMask)
+    // In a reduction over one of m_fixeds that descends: its last offset from the low index, as
+    // the leaves are from its end (fixedDescMask); m_itemLo is added after
     int64_t m_itemFixedLast = -1;
+    // Low index of the range of the fixed-size array a reduction is over: 'item.index' is the
+    // element's index, not its offset in storage (IEEE 1800-2023 7.12.4)
+    int32_t m_itemLo = 0;
     // What the text form holds besides the problem (dvs_text_meta_t)
     std::vector<std::string> m_files;  // The site's files, its own first
     std::map<std::string, uint32_t> m_fileIds;  // Index of each of m_files
@@ -2531,6 +2534,13 @@ class DvsProblemBuilder final {
     }
     // The value of nodep, a random variable or an element or member of one
     Value readValue(AstNodeExpr* nodep) { return elementValues(nodep).front(); }
+    // The index of the first element, in storage order, of nodep, an array reduced: the low
+    // index of a fixed-size array's range, 0 of a dynamic array or queue
+    static int32_t itemLo(const AstNodeExpr* nodep) {
+        const AstUnpackArrayDType* const adtypep
+            = VN_CAST(nodep->dtypep()->skipRefp(), UnpackArrayDType);
+        return adtypep ? adtypep->declRange().lo() : 0;
+    }
     Value reduction(AstCMethodHard* nodep) {
         dvs_binop_t op;
         switch (nodep->method()) {
@@ -2553,6 +2563,7 @@ class DvsProblemBuilder final {
             m_itemLevel = level;
             VL_RESTORER(m_itemFixed);
             VL_RESTORER(m_itemFixedLast);
+            VL_RESTORER(m_itemLo);
             m_itemFixed = fixedRef(nodep->fromp()) != nullptr;
             m_itemFixedLast = -1;
             if (m_itemFixed) {
@@ -2560,6 +2571,7 @@ class DvsProblemBuilder final {
                     = unpackedDims(fixedRef(nodep->fromp())->dtypep())[0];
                 if (dvsDescends(dimp)) m_itemFixedLast = dimp->elementsConst() - 1;
             }
+            m_itemLo = itemLo(nodep->fromp());
             const Value body = withp ? expr(VN_AS(withp->exprp(), NodeExpr)) : item;
             --m_levels;
             return {dvs_builder_expr_reduce(m_builderp, op, id, level, body.expr), body.width,
@@ -2570,10 +2582,11 @@ class DvsProblemBuilder final {
         VL_RESTORER(m_itemIndex);
         VL_RESTORER(m_itemLevel);
         m_itemLevel = -1;  // 'item.index' is bound by newBoundp
+        const int32_t lo = itemLo(nodep->fromp());
         Value result = items[0];
         for (size_t i = 0; i < items.size(); ++i) {
             m_itemp = &items[i];
-            m_itemIndex = i;
+            m_itemIndex = lo + static_cast<int64_t>(i);
             const Value term = withp ? expr(VN_AS(withp->exprp(), NodeExpr)) : items[i];
             result = i ? binary(op, result, term, false) : term;
         }
@@ -2839,6 +2852,10 @@ class DvsProblemBuilder final {
                 Value index = loopIndex(m_itemLevel);
                 if (m_itemFixed && m_itemFixedLast >= 0) {
                     index = binary(DVS_BIN_SUB, constant(m_itemFixedLast, 32, true), index, false);
+                }
+                if (m_itemLo) {
+                    index = binary(DVS_BIN_ADD, index,
+                                   constant(static_cast<uint32_t>(m_itemLo), 32, true), false);
                 }
                 return m_itemFixed && !nodep->isSigned() ? asUnsigned(index) : index;
             }
