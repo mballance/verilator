@@ -13,7 +13,10 @@ test.scenarios('simulator')
 test.top_filename = "t/t_cover_expr.v"
 test.golden_filename = "t/t_cover_line_expr.out"
 
-test.compile(verilator_flags2=['--cc --coverage-line --coverage-branch --coverage-expr'])
+# The golden records the randomize() branch with no solver available, so pin
+# the solver that reports that, whatever the build's default solver is
+test.compile(
+    verilator_flags2=['--cc --coverage-line --coverage-branch --coverage-expr --solver-smt'])
 
 test.execute()
 
