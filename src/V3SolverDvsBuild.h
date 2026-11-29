@@ -166,8 +166,9 @@ bool dvsIsMappable(const AstNodeExpr* nodep) VL_MT_DISABLED;
 // return true if all are supported (V3SolverDvsCheck.cpp)
 bool dvsSiteSupported(const DvsSite& site) VL_MT_DISABLED;
 
-// The class of a class handle of dtypep, or of the elements of a fixed-size unpacked array, a
-// dynamic array or a queue of them; else nullptr
+// The class of a class handle of dtypep, or of the elements of a fixed-size unpacked array of
+// them, or of the leaves of a dynamic array, queue or associative array of them (through any
+// dimensions); else nullptr
 AstClass* dvsHandleClassp(const AstNodeDType* dtypep) VL_MT_DISABLED;
 
 // True if dv-solve imports arrays across objects (DVS_HAS_ARRAY_IMPORTS)
@@ -178,17 +179,36 @@ bool dvsArrayImports() VL_MT_DISABLED;
 // another object's constraints read are exported (DvsSite::arrayExportsp).
 bool dvsIsArrayExport(const AstVar* varp) VL_MT_DISABLED;
 
-// True if dtypep is a dynamic array or queue of class handles: a slot array
+// True if dtypep is a dynamic array, queue or associative array of class handles, or of
+// arrays of them: a slot array (of its leaves)
 bool dvsIsSlotArray(const AstNodeDType* dtypep) VL_MT_DISABLED;
+
+// True if dtypep is a slot array other than a dynamic array or queue of class handles: an
+// associative array of them, or an array of arrays of them. It is passed as a view of its
+// leaves (vlDvsHandles); constraints read its objects through the hidden slots V3SolverDvs
+// adds, not through it.
+bool dvsIsLeafSlotArray(const AstNodeDType* dtypep) VL_MT_DISABLED;
+
+// Mark varp, a member V3SolverDvs adds to a class, as a hidden slot of its part: a class handle
+// or a queue of them, set before the part is registered, through which the constraints read
+// objects that an associative array of class handles, or an array of arrays of them, holds
+void dvsAddHiddenSlot(const AstVar* varp) VL_MT_DISABLED;
+
+// True if varp is a hidden slot (dvsAddHiddenSlot)
+bool dvsIsHiddenSlot(const AstVar* varp) VL_MT_DISABLED;
+
+// True if varp is a slot member of its class: a rand class handle of an object, or an array of
+// them, or a hidden slot
+bool dvsIsSlotVar(const AstVar* varp) VL_MT_DISABLED;
 
 // The element of a slot array that nodep compares with null ('a[i] != null', 'a[i] == null'),
 // or nullptr
 AstCMethodHard* dvsSlotNullComparep(const AstNodeExpr* nodep) VL_MT_DISABLED;
 
 // The slots of the part of classp: its rand class-handle members, each element of its rand
-// fixed-size unpacked arrays of them (in storage order), and each of its rand dynamic arrays
-// and queues of them (a slot array), base class first, in declaration order. Returns the
-// members.
+// fixed-size unpacked arrays of them (in storage order), each of its rand dynamic arrays,
+// queues and associative arrays of them (a slot array), and its hidden slots, base class
+// first, in declaration order. Returns the members.
 std::vector<AstVar*> dvsSlots(const AstClass* classp) VL_MT_DISABLED;
 
 // True if nodep is a rand class handle of this object, or a rand class-handle member of one

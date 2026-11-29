@@ -182,7 +182,14 @@
 //    names the element by a constant or the loop level, 'q[i] != null' is the
 //    element's bit, and its size() a size (random outside a 'foreach' over it).
 //    A site part iterates the object's array through a mirror, a slot array of
-//    its own passed the same queue.
+//    its own passed the same queue. An associative array of handles, or an array
+//    of arrays of them with a dynamic dimension, is one slot array of its leaves
+//    (vlDvsHandles), not resized; the constraints read its objects through the
+//    hidden slots V3SolverDvs adds (handles and queues of them, set before the
+//    part is registered: V3SolverDvs hideHandles()).
+//  * A randc variable of the part is RAND: as one handle of the class solves the
+//    parts of all its objects, each object keeps the values of its cycle
+//    (VlDvsRandcHist), a STATE array the variable is not in (addRandcHists()).
 //  * Its exports are its random variables (each element of an unpacked
 //    array), in the class's layout: the base class's layout, then the class's
 //    own members in declaration order, so the layout of a class is a prefix
@@ -486,6 +493,8 @@ class DvsProblemBuilder final {
     std::set<const AstMemberDType*> m_readMembers;
     bool m_failed = false;  // An unsupported construct was reported
     bool m_randc = false;  // A random variable is randc: the object keeps its cycles
+    // The randc variables of the part of a class, each with its problem variable
+    std::vector<std::pair<AstVar*, uint32_t>> m_partRandcs;
     bool m_randGuard = false;  // Under a condition that depends on a random variable
     // A value wider than 64 bits is one problem variable (or array element), not its words
     const bool m_wide;
@@ -625,9 +634,12 @@ class DvsProblemBuilder final {
         if (!pair.second) return pair.first->second;
         if (m_ownVars) varp->user3(true);
         addVars({varp, false}, varp->dtypep(), true, m_site.checkOnly, true);
-        // dv-solve keeps the cycle of each element of a randc variable (IEEE 1800-2023
-        // 18.4.2), which is at most 64 bits wide (dvsRandVarUnsupported)
-        if (varp->isRandC() && !m_site.checkOnly) {
+        // Of the part of a class, its object keeps the cycle (addRandcHists())
+        if (varp->isRandC() && !m_site.checkOnly && m_site.part && !m_site.inlinePart) {
+            m_partRandcs.emplace_back(varp, pair.first->second);
+        } else if (varp->isRandC() && !m_site.checkOnly) {
+            // dv-solve keeps the cycle of each element of a randc variable (IEEE 1800-2023
+            // 18.4.2), which is at most 64 bits wide (dvsRandVarUnsupported)
             for (uint32_t id = pair.first->second; id < m_varInfos.size(); ++id) {
                 dvs_builder_set_var_kind(m_builderp, id, DVS_VAR_RANDC);
             }
@@ -1342,7 +1354,7 @@ class DvsProblemBuilder final {
     uint32_t arrayId(AstNodeExpr* arrayp) {
         AstVarRef* const refp = VN_CAST(arrayp, VarRef);
         if (AstVar* const fixedp = fixedRef(arrayp)) return fixedArrayId(fixedp);
-        if (refp && refp->varp()->rand().isRandomizable() && dvsIsSlotArray(refp->dtypep())) {
+        if (refp && dvsIsSlotVar(refp->varp()) && dvsIsSlotArray(refp->dtypep())) {
             return slotArrayId(refp->varp());
         }
         // Of another object, or in a site part of the object randomized
@@ -2785,7 +2797,7 @@ class DvsProblemBuilder final {
             // index; else an import
             AstCMethodHard* const atp = VN_CAST(VN_AS(nodep, MemberRef)->fromp(), CMethodHard);
             const AstVarRef* const refp = atp ? VN_CAST(atp->fromp(), VarRef) : nullptr;
-            if (refp && !refp->varp()->rand().isRandomizable()) {
+            if (refp && !dvsIsSlotVar(refp->varp())) {
                 return elemValue(fieldArrayId(nodep), expr(atp->pinsp()));
             }
             return readValue(nodep);
@@ -3592,7 +3604,7 @@ class DvsProblemBuilder final {
         // A slot array; not a variable of handles that is not random (arrayId)
         const AstVarRef* const fromRefp = VN_CAST(headerp->fromp(), VarRef);
         if (dvsIsSlotArray(headerp->fromp()->dtypep())
-            && !(fromRefp && !fromRefp->varp()->rand().isRandomizable())) {
+            && !(fromRefp && !dvsIsSlotVar(fromRefp->varp()))) {
             m_slotLoopVars.insert(varp);
         }
         dvs_builder_foreach_begin(m_builderp, id, level);
@@ -4387,6 +4399,7 @@ public:
                     UASSERT_OBJ(index == expected++, varp, "Export out of layout order");
                 }
             });
+            addRandcHists();
 #ifdef DVS_HAS_ARRAY_IMPORTS
             // The array exports, in array layout order, read or not here
             const std::map<const AstVar*, uint32_t>& layout = arrayLayout(classp);
@@ -4587,6 +4600,65 @@ public:
         exprp->dtypeSetUInt64();  // A pointer; its type is not emitted
         return exprp;
     }
+    // The randc variables of the part of a class: dv-solve solves the parts of the objects
+    // together, on one handle of the class of the first (the problem of each walk), so their
+    // cycles (IEEE 1800-2023 18.4.2) are kept by the objects. Each has a history
+    // (VlDvsRandcHist), a member of the class declaring it, of the values of its cycle: a
+    // STATE array the variable is not in, while its rand_mode() is on. VlDvsParts adds the
+    // value solved, and starts new cycles when no value is left (the call is unsatisfied).
+    void addRandcHists() {
+        FileLine* const flp = m_site.flp;
+        for (const auto& it : m_partRandcs) {
+            AstVar* const varp = it.first;
+            AstClass* const ownerp = VN_AS(varp->user2p(), Class);
+            const std::string name = "__Vdvs_hist_" + varp->name();
+            AstVar* histp = nullptr;
+            for (AstNode* itemp = ownerp->membersp(); itemp; itemp = itemp->nextp()) {
+                AstVar* const memberp = VN_CAST(itemp, Var);
+                if (memberp && memberp->name() == name) histp = memberp;
+            }
+            const int width = varp->width();
+            if (!histp) {
+                const char* const ctype = width <= 8    ? "CData"
+                                          : width <= 16 ? "SData"
+                                          : width <= 32 ? "IData"
+                                                        : "QData";
+                AstCDType* const dtypep
+                    = new AstCDType{flp, std::string{"VlDvsRandcHist<"} + ctype + ">"};
+                v3Global.rootp()->typeTablep()->addTypesp(dtypep);
+                histp = new AstVar{varp->fileline(), VVarType::MEMBER, name, dtypep};
+                histp->isInternal(true);
+                histp->user2p(ownerp);
+                ownerp->addMembersp(histp);
+            }
+            // Bound to the variable before the part is added, and whether it is solved
+            AstCStmt* const bindp = new AstCStmt{flp};
+            bindp->add(newArgRefp(flp, {histp, false}, VAccess::READWRITE));
+            bindp->add(".bind(");
+            bindp->add(newArgRefp(flp, {varp, false}, VAccess::READWRITE));
+            bindp->add(", ");
+            const RandomizeMode mode = {.asUQuad = varp->user1()};
+            if (mode.usesMode) {
+                AstNodeExpr* const offp = newModeBitsp(flp, m_site.classp, mode, 1);
+                bindp->add(new AstEq{flp, offp, new AstConst{flp, AstConst::Unsized64{}, 0}});
+            } else {
+                bindp->add("true");
+            }
+            bindp->add(");\n");
+            m_funcp->addStmtsp(bindp);
+            // Its array, and the constraint that the variable is not in it
+            const uint32_t histId = newArray(varp->dtypep(), false, varName(varp) + "$cycle");
+            m_args.push_back({histp, false});
+            const uint32_t level = m_levels++;
+            const Value isIn = sameSign(DVS_BIN_EQ, elemValue(histId, loopIndex(level)),
+                                        varValue(it.second), true);
+            --m_levels;
+            const Value inside{
+                dvs_builder_expr_reduce(m_builderp, DVS_BIN_BOR, histId, level, isIn.expr), 1,
+                false, true};
+            addHard(logNot(inside).expr, varp->fileline());
+        }
+    }
     // The randc cycles of the object (VlDvsRandc), a member of the base-most class of the
     // site's, made on first use
     AstVar* randcVarp() {
@@ -4690,7 +4762,17 @@ public:
         callp->addPinsp(inactivep);
         for (const Arg& arg : m_args) callp->addPinsp(newArgp(flp, arg));
         for (AstVar* const slotp : slots(classp)) {
-            callp->addPinsp(newArgRefp(flp, {slotp, false}, VAccess::READWRITE));
+            AstNodeExpr* const refp = newArgRefp(flp, {slotp, false}, VAccess::READWRITE);
+            if (!dvsIsLeafSlotArray(slotp->dtypep())) {
+                callp->addPinsp(refp);
+                continue;
+            }
+            // A view of its leaves
+            AstCExpr* const cexprp = new AstCExpr{flp, "vlDvsHandles("};
+            cexprp->add(refp);
+            cexprp->add(")");
+            cexprp->dtypeFrom(refp);
+            callp->addPinsp(cexprp);
         }
         for (const HiddenSlot& hidden : m_hiddenSlots) {
             callp->addPinsp(newArgRefp(flp, {hidden.varp, false}, VAccess::READWRITE));
@@ -4724,12 +4806,33 @@ AstNodeExpr* dvsNewPartCallp(const DvsSite& site, AstNodeFTask* funcp, bool ownV
 
 AstClass* dvsHandleClassp(const AstNodeDType* dtypep) {
     dtypep = dtypep->skipRefp();
-    if (isDynArray(dtypep)) dtypep = dtypep->subDTypep()->skipRefp();
-    while (const AstUnpackArrayDType* const adtypep = VN_CAST(dtypep, UnpackArrayDType)) {
-        dtypep = adtypep->subDTypep()->skipRefp();
+    // A dynamic array, queue or associative array: through any dimensions after it
+    const bool dynamic = isDynArray(dtypep);
+    if (dynamic) dtypep = dtypep->subDTypep()->skipRefp();
+    while (VN_IS(dtypep, UnpackArrayDType) || (dynamic && isDynArray(dtypep))) {
+        dtypep = dtypep->subDTypep()->skipRefp();
     }
     const AstClassRefDType* const refp = VN_CAST(dtypep, ClassRefDType);
     return refp ? refp->classp() : nullptr;
+}
+
+// The members V3SolverDvs adds as hidden slots (dvsAddHiddenSlot)
+static std::set<const AstVar*> s_hiddenSlots;
+
+void dvsAddHiddenSlot(const AstVar* varp) { s_hiddenSlots.insert(varp); }
+
+bool dvsIsHiddenSlot(const AstVar* varp) { return s_hiddenSlots.count(varp) != 0; }
+
+bool dvsIsSlotVar(const AstVar* varp) {
+    if (dvsIsHiddenSlot(varp)) return true;
+    return varp->rand().isRandomizable() && !varp->lifetime().isStatic()
+           && dvsHandleClassp(varp->dtypep());
+}
+
+bool dvsIsLeafSlotArray(const AstNodeDType* dtypep) {
+    return dvsIsSlotArray(dtypep)
+           && (VN_IS(dtypep->skipRefp(), AssocArrayDType)
+               || !VN_IS(dtypep->skipRefp()->subDTypep()->skipRefp(), ClassRefDType));
 }
 
 bool dvsArrayImports() {
@@ -4752,7 +4855,7 @@ bool dvsIsArrayExport(const AstVar* varp) {
 }
 
 bool dvsIsSlotArray(const AstNodeDType* dtypep) {
-    return isDynArray(dtypep) && VN_IS(dtypep->skipRefp()->subDTypep()->skipRefp(), ClassRefDType);
+    return isDynArray(dtypep) && dvsHandleClassp(dtypep);
 }
 
 AstCMethodHard* dvsSlotNullComparep(const AstNodeExpr* nodep) {
@@ -4773,10 +4876,7 @@ AstCMethodHard* dvsSlotNullComparep(const AstNodeExpr* nodep) {
 std::vector<AstVar*> dvsSlots(const AstClass* classp) {
     std::vector<AstVar*> slots;
     const_cast<AstClass*>(classp)->foreachMember([&](AstClass*, AstVar* varp) {
-        if (varp->rand().isRandomizable() && !varp->lifetime().isStatic()
-            && dvsHandleClassp(varp->dtypep())) {
-            slots.push_back(varp);
-        }
+        if (dvsIsSlotVar(varp)) slots.push_back(varp);
     });
     return slots;
 }
@@ -4795,10 +4895,7 @@ bool dvsIsSlotPath(const AstNodeExpr* nodep) {
     const AstNodeVarRef* const refp = VN_CAST(nodep, NodeVarRef);
     const AstMemberRef* const selp = VN_CAST(nodep, MemberRef);
     const AstVar* const varp = refp ? refp->varp() : selp ? selp->varp() : nullptr;
-    if (!varp || !varp->rand().isRandomizable() || varp->lifetime().isStatic()
-        || !dvsHandleClassp(varp->dtypep())) {
-        return false;
-    }
+    if (!varp || !dvsIsSlotVar(varp)) return false;
     return refp ? varp->isClassMember() : dvsIsSlotPath(selp->fromp());
 }
 
@@ -4967,8 +5064,12 @@ std::string dvsRandVarUnsupported(const AstVar* varp, bool part) {
     }
     if (!fieldsWhy.empty()) return fieldsWhy;
     if (varp->isRandC()) {
-        // dv-solve keeps randc cycles in the handle of a problem solved alone
-        if (part) return "randc variable in a constraint across objects";
+        // Across objects, a randc variable keeps its cycle in its object (VlDvsRandcHist)
+        if (part
+            && (isDynArray(varp->dtypep()) || !dtypep->isIntegralOrPacked()
+                || VN_IS(varp->dtypep()->skipRefp(), UnpackArrayDType))) {
+            return "randc array in a constraint across objects";
+        }
         if (isDynArray(varp->dtypep())) return "randc dynamic array, queue or associative array";
         if (dtypep->width() > VL_QUADSIZE) return "randc variable wider than 64 bits";
     }

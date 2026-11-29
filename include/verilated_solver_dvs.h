@@ -177,6 +177,141 @@ struct VlDvsVars<VlQueue<VlClassRef<T_Class>, N_MaxSize>> final {
         *slotr++ = VlDvsSlot{nullptr, &var, size, elem, resize};
     }
 };
+/// The objects of the class handles of a value (its leaves, through dynamic arrays, queues,
+/// associative arrays and fixed-size unpacked arrays), in storage and key order, each
+/// nullptr if null
+template <typename T_Class>
+void vlDvsHandleLeaves(const VlClassRef<T_Class>& value, std::vector<const void*>& leaves);
+template <typename T_Elem, std::size_t N_Depth>
+void vlDvsHandleLeaves(const VlUnpacked<T_Elem, N_Depth>& value, std::vector<const void*>& leaves);
+template <typename T_Elem, std::size_t N_MaxSize>
+void vlDvsHandleLeaves(const VlQueue<T_Elem, N_MaxSize>& value, std::vector<const void*>& leaves);
+template <typename T_Key, typename T_Value>
+void vlDvsHandleLeaves(const VlAssocArray<T_Key, T_Value>& value,
+                       std::vector<const void*>& leaves);
+template <typename T_Class>
+void vlDvsHandleLeaves(const VlClassRef<T_Class>& value, std::vector<const void*>& leaves) {
+    leaves.push_back(VlDvsVars<VlClassRef<T_Class>>::objp(value));
+}
+template <typename T_Elem, std::size_t N_Depth>
+void vlDvsHandleLeaves(const VlUnpacked<T_Elem, N_Depth>& value,
+                       std::vector<const void*>& leaves) {
+    for (std::size_t i = 0; i < N_Depth; ++i) vlDvsHandleLeaves(value[i], leaves);
+}
+template <typename T_Elem, std::size_t N_MaxSize>
+void vlDvsHandleLeaves(const VlQueue<T_Elem, N_MaxSize>& value, std::vector<const void*>& leaves) {
+    for (int32_t i = 0; i < value.size(); ++i) vlDvsHandleLeaves(value.at(i), leaves);
+}
+template <typename T_Key, typename T_Value>
+void vlDvsHandleLeaves(const VlAssocArray<T_Key, T_Value>& value,
+                       std::vector<const void*>& leaves) {
+    for (const auto& it : value) vlDvsHandleLeaves(it.second, leaves);
+}
+/// A slot argument that is an associative array of class handles, or an array of arrays of
+/// them, one dimension dynamic at least (vlDvsHandles): a slot array of its leaves, in the
+/// order of a 'foreach' over all its dimensions. Its size is not random.
+template <typename T_Value>
+struct VlDvsHandleView final {
+    T_Value& value;
+};
+template <typename T_Value>
+VlDvsHandleView<T_Value> vlDvsHandles(T_Value& value) {
+    return VlDvsHandleView<T_Value>{value};
+}
+template <typename T_Value>
+struct VlDvsVars<VlDvsHandleView<T_Value>> final {
+    static constexpr std::size_t count = 0;
+    static constexpr std::size_t arrays = 0;
+    static constexpr std::size_t slots = 1;
+    // The leaves of the value last sized, as a solve sizes a slot array before reading its
+    // elements
+    static std::vector<const void*>& leaves(const void* valuep, bool fresh) {
+        static thread_local const void* t_valuep = nullptr;
+        static thread_local std::vector<const void*> t_leaves;
+        if (fresh || t_valuep != valuep) {
+            t_valuep = valuep;
+            t_leaves.clear();
+            vlDvsHandleLeaves(*static_cast<const T_Value*>(valuep), t_leaves);
+        }
+        return t_leaves;
+    }
+    static std::size_t size(const void* valuep) { return leaves(valuep, true).size(); }
+    static const void* elem(const void* valuep, std::size_t i) {
+        const std::vector<const void*>& all = leaves(valuep, false);
+        return i < all.size() ? all[i] : nullptr;
+    }
+    static void resize(void*, std::size_t) {}  // Its size is not random
+    static void addrs(VlDvsHandleView<T_Value>& var, void**&, VlDvsArray*&, VlDvsSlot*& slotr) {
+        *slotr++ = VlDvsSlot{nullptr, &var.value, size, elem, resize};
+    }
+};
+
+//=============================================================================
+// VlDvsRandcHist
+
+/// The values a randc variable of an object took in its current cycle (IEEE 1800-2023
+/// 18.4.2), when it is solved across objects: the part of its class excludes them, and
+/// VlDvsParts adds the value solved, or starts new cycles if no value is left. A member of
+/// the class declaring the variable; a copy of the object starts a new cycle.
+class VlDvsRandcHistBase VL_NOT_FINAL {
+public:
+    virtual ~VlDvsRandcHistBase() = default;
+    // Add the variable's value to the cycle, if it is solved
+    virtual void push() = 0;
+    // Start a new cycle; return whether the one ended took a value
+    virtual bool clear() = 0;
+};
+template <typename T_Var>
+class VlDvsRandcHist final : public VlDvsRandcHistBase {
+    std::vector<T_Var> m_values;  // Of the current cycle
+    T_Var* m_varp = nullptr;  // The variable, bound before each solve
+    bool m_on = false;  // Its rand_mode() is on: it is solved
+
+public:
+    VlDvsRandcHist() = default;
+    VlDvsRandcHist(const VlDvsRandcHist&) {}
+    VlDvsRandcHist& operator=(const VlDvsRandcHist&) { return *this; }
+    ~VlDvsRandcHist() override = default;
+    // Bind the variable, before its part is added; while its rand_mode() is off, its value is
+    // not excluded, nor added
+    void bind(T_Var& var, bool on) {
+        m_varp = &var;
+        m_on = on;
+    }
+    std::size_t size() const { return m_on ? m_values.size() : 0; }
+    const T_Var* data() const { return m_values.data(); }
+    void push() override {
+        if (m_on && m_varp) m_values.push_back(*m_varp);
+    }
+    bool clear() override {
+        const bool any = !m_values.empty();
+        m_values.clear();
+        return any;
+    }
+};
+/// Histories of the parts added by the VL_DVS_PART being evaluated (VlDvsParts::add takes them)
+std::vector<VlDvsRandcHistBase*>& vlDvsRandcPending();
+/// A randc history is a STATE problem array of the values excluded
+template <typename T_Var>
+struct VlDvsVars<VlDvsRandcHist<T_Var>> final {
+    using Hist = VlDvsRandcHist<T_Var>;
+    static constexpr std::size_t count = 0;
+    static constexpr std::size_t arrays = 1;
+    static constexpr std::size_t slots = 0;
+    static std::size_t size(const void* histp) { return static_cast<const Hist*>(histp)->size(); }
+    static void read(void* histp, void* datap, std::size_t n) {
+        const Hist& hist = *static_cast<const Hist*>(histp);
+        for (std::size_t i = 0; i < n && i < hist.size(); ++i) {
+            static_cast<T_Var*>(datap)[i] = hist.data()[i];
+        }
+    }
+    static void write(void*, const void*, std::size_t) {}  // Not random
+    static void addrs(Hist& var, void**&, VlDvsArray*& arrayr, VlDvsSlot*&) {
+        *arrayr++ = VlDvsArray{&var, sizeof(T_Var), size, read, write};
+        vlDvsRandcPending().push_back(&var);
+    }
+};
+
 /// An unpacked array is one variable (or slot) per element, in storage order
 template <typename T_Elem, std::size_t N_Depth>
 struct VlDvsVars<VlUnpacked<T_Elem, N_Depth>> final {

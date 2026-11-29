@@ -1,17 +1,13 @@
-%Error: t/t_dvs_global_state_index_unsup.v:58:32: Unsupported: index of an array of class handles that is not a constant or a 'foreach' index, in a randomize() with {...} with --solver-dvs
-   58 |     void'(n.randomize() with {q[pick].x == 4;});
+%Error: t/t_dvs_global_state_index_unsup.v:44:32: Unsupported: index of an array of class handles that is not a constant or a 'foreach' index, in a randomize() with {...} with --solver-dvs
+   44 |     void'(n.randomize() with {q[pick].x == 4;});
       |                                ^
         ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
-%Error: t/t_dvs_global_state_index_unsup.v:22:18: Unsupported: index of an array of class handles that is not a constant, a 'foreach' index, or a state value with --solver-dvs
+%Error: t/t_dvs_global_state_index_unsup.v:18:18: Unsupported: index of an array of class handles that is not a constant, a 'foreach' index, or a state value with --solver-dvs
                                                 : ... note: In instance 't'
-   22 |   constraint c {q[ridx].x == 1;}
+   18 |   constraint c {q[ridx].x == 1;}
       |                  ^
-%Error: t/t_dvs_global_state_index_unsup.v:29:36: Unsupported: index of an array of class handles that is not a constant, a 'foreach' index, or a state value with --solver-dvs
+%Error: t/t_dvs_global_state_index_unsup.v:25:36: Unsupported: index of an array of class handles that is not a constant, a 'foreach' index, or a state value with --solver-dvs
                                                 : ... note: In instance 't'
-   29 |   constraint c {foreach (vals[i]) q[vals[i]].x == 2;}
+   25 |   constraint c {foreach (vals[i]) q[vals[i]].x == 2;}
       |                                    ^
-%Error: t/t_dvs_global_state_index_unsup.v:36:20: Unsupported: index of an array of class handles of another object that is not a constant or a 'foreach' index with --solver-dvs
-                                                : ... note: In instance 't'
-   36 |   constraint c {h.q[pick].x == 3;}
-      |                    ^
 %Error: Exiting due to

@@ -11,10 +11,6 @@ class Leaf;
   rand bit [7:0] x;
 endclass
 
-class Holder;
-  rand Leaf q[$];
-endclass
-
 // A random index
 class BadRand;
   rand Leaf q[$];
@@ -29,13 +25,6 @@ class BadLoop;
   constraint c {foreach (vals[i]) q[vals[i]].x == 2;}
 endclass
 
-// An array of handles of another object
-class BadOther;
-  rand Holder h;
-  int pick;
-  constraint c {h.q[pick].x == 3;}
-endclass
-
 class Inline;
   rand Leaf q[$];
   int pick;
@@ -45,15 +34,12 @@ module t;
   initial begin
     BadRand br;
     BadLoop bl;
-    BadOther bo;
     Inline n;
     br = new;
     bl = new;
-    bo = new;
     n = new;
     void'(br.randomize());
     void'(bl.randomize());
-    void'(bo.randomize());
     // In a randomize() with {...}
     void'(n.randomize() with {q[pick].x == 4;});
   end

@@ -94,18 +94,16 @@ class SolverDvsLowering final : public V3SolverLowering {
     // The arrays that the parts of classes export: those another object's constraints read
     // (DvsSite::arrayExportsp, arrayExports())
     std::set<const AstVar*> m_arrayExports;
+    // The statements that set the hidden slots of each constraint block (hideHandles()),
+    // before the part of an object of a class with the block is registered; owned
+    std::map<const AstConstraint*, AstNodeStmt*> m_hiddenFills;
+    size_t m_hiddenCount = 0;  // Hidden slots and key queues made, for their names
 
 public:
     // CONSTRUCTORS
     SolverDvsLowering(VMemberMap& memberMap, V3UniqueNames& uniqueNames,
                       const RandModeVars& modeVars, VNDeleter& deleter)
         : V3SolverLowering{memberMap, uniqueNames, modeVars, deleter} {
-        v3Global.rootp()->foreach([&](const AstClass* classp) {
-            if (!classp->user1()) return;
-            for (const AstVar* const slotp : dvsSlots(classp)) {
-                m_slotClasses.insert(dvsHandleClassp(slotp->dtypep()));
-            }
-        });
         v3Global.rootp()->foreach([&](AstConstraint* constrp) {
             foldIsUnbounded(constrp->itemsp());
             foldLocatorSize(constrp->itemsp());
@@ -113,9 +111,29 @@ public:
             // Not those not solved
             if (!isClone(constrp)) inlineFuncs(constrp->itemsp());
         });
+        // Before the slots of any class are known, as it adds hidden slots
+        v3Global.rootp()->foreach([&](AstClass* classp) {
+            for (AstNode* itemp = classp->membersp(); itemp; itemp = itemp->nextp()) {
+                AstConstraint* const constrp = VN_CAST(itemp, Constraint);
+                if (constrp && !isClone(constrp) && constrp->itemsp()) {
+                    hideHandles(classp, constrp);
+                }
+            }
+        });
+        v3Global.rootp()->foreach([&](const AstClass* classp) {
+            if (!classp->user1()) return;
+            for (const AstVar* const slotp : dvsSlots(classp)) {
+                m_slotClasses.insert(dvsHandleClassp(slotp->dtypep()));
+            }
+        });
         arrayExports();
     }
-    ~SolverDvsLowering() override = default;
+    ~SolverDvsLowering() override {
+        for (const auto& it : m_hiddenFills) {
+            AstNode* const stmtsp = it.second;
+            VL_DO_DANGLING(stmtsp->deleteTree(), stmtsp);
+        }
+    }
 
 private:
     // METHODS
@@ -166,10 +184,7 @@ private:
                 const AstNodeVarRef* const refp = VN_CAST(nodep, NodeVarRef);
                 const AstMemberRef* const selp = VN_CAST(nodep, MemberRef);
                 const AstVar* const varp = refp ? refp->varp() : selp ? selp->varp() : nullptr;
-                if (!varp || !varp->rand().isRandomizable() || varp->lifetime().isStatic()
-                    || !dvsHandleClassp(varp->dtypep())) {
-                    return false;
-                }
+                if (!varp || !dvsIsSlotVar(varp)) return false;
                 if (refp)
                     return inlined ? classp && memberOf(varp, classp) : varp->isClassMember();
                 if (inlined && isObject(selp->fromp())) return true;
@@ -328,11 +343,15 @@ private:
             }
         }
         AstTask* const taskp = partTaskp(classp);
+        // Its hidden slots first, as the part reads them
+        addHiddenFills(classp, taskp);
         AstNodeExpr* const callp = dvsNewPartCallp(site, taskp, ownVars);
         if (!callp) return nullptr;
-        // Once registered, the parts of the objects of its slots
+        // Once registered, the parts of the objects of its slots (those of a hidden slot are
+        // reached through the slots of the objects)
         AstNodeStmt* slotsp = nullptr;
         for (AstVar* const slotp : dvsSlots(classp)) {
+            if (dvsIsHiddenSlot(slotp)) continue;
             AstTask* const slotTaskp = partTaskp(dvsHandleClassp(slotp->dtypep()));
             AstNodeModule* const modp = VN_AS(slotp->user2p(), NodeModule);
             const auto partOfp = [&](AstNodeExpr* refp) {
@@ -344,6 +363,13 @@ private:
                                  partCallp->makeStmt()};
             };
             AstVarRef* const refp = new AstVarRef{flp, modp, slotp, VAccess::READ};
+            if (dvsIsLeafSlotArray(slotp->dtypep())) {
+                // Each leaf, through each dimension
+                slotsp
+                    = AstNode::addNext(slotsp, new AstBegin{flp, "__Vdvs_" + slotp->name(),
+                                                            newLeavesLoopp(refp, partOfp), true});
+                continue;
+            }
             if (dvsIsSlotArray(slotp->dtypep())) {
                 // foreach (slot[i]) if (slot[i] != null) slot[i].__Vdvs_part();
                 AstVar* const indexp
@@ -367,6 +393,33 @@ private:
         }
         taskp->addStmtsp(new AstIf{flp, callp, slotsp});
         return taskp;
+    }
+    // Statements running fn on each leaf of arrayp, an array of class handles or of arrays of
+    // them (dvsIsLeafSlotArray), through a loop over each of its dimensions; arrayp is taken
+    static AstNodeStmt* newLeavesLoopp(AstNodeExpr* arrayp,
+                                       const std::function<AstNodeStmt*(AstNodeExpr*)>& fn,
+                                       int depth = 0) {
+        FileLine* const flp = arrayp->fileline();
+        const AstNodeDType* const dtypep = arrayp->dtypep()->skipRefp();
+        if (VN_IS(dtypep, ClassRefDType)) return fn(arrayp);
+        const AstAssocArrayDType* const assocp = VN_CAST(dtypep, AssocArrayDType);
+        const AstUnpackArrayDType* const unpackp = VN_CAST(dtypep, UnpackArrayDType);
+        AstNodeDType* const indexDTypep = assocp ? assocp->keyDTypep() : arrayp->findIntDType();
+        AstVar* const indexp = new AstVar{flp, VVarType::BLOCKTEMP,
+                                          "__Vdvs_i" + std::to_string(depth), indexDTypep};
+        AstNodeExpr* elemp;
+        AstNodeExpr* const indexRefp = new AstVarRef{flp, indexp, VAccess::READ};
+        if (assocp) {
+            elemp = new AstAssocSel{flp, arrayp->cloneTree(false), indexRefp};
+        } else if (unpackp) {
+            elemp = new AstArraySel{flp, arrayp->cloneTree(false), indexRefp};
+        } else {
+            elemp
+                = new AstCMethodHard{flp, arrayp->cloneTree(false), VCMethod::ARRAY_AT, indexRefp};
+        }
+        elemp->dtypep(dtypep->subDTypep());
+        return new AstForeach{flp, new AstForeachHeader{flp, arrayp, indexp},
+                              newLeavesLoopp(elemp, fn, depth + 1)};
     }
     // Call fn with each class handle of refp, a handle or a fixed-size unpacked array of them,
     // in storage order: refp, or a new select of each element; fn takes each, refp is taken
@@ -937,6 +990,495 @@ private:
         }
         return itemsp;
     }
+    // HIDDEN SLOTS
+    // The constraints of a class read the objects of its rand class handles through slot
+    // paths (V3SolverDvsBuild): each element of a fixed-size array of handles is a slot, a
+    // dynamic array or queue of them a slot array, whose element a slot path selects by a
+    // constant or the index of a 'foreach' over it (once per path). Others are read through
+    // hidden slots (dvsAddHiddenSlot), members of the class that the part's method sets
+    // before it registers the part (addHiddenFills()):
+    //  * An object selected from an associative array of handles, or an array of arrays of
+    //    them with a dynamic dimension (dvsIsLeafSlotArray), by keys and indices read before
+    //    the call ('a["k"].x', 's.a[k].x'): a hidden handle, null if a handle on the way is
+    //    null or a key is not in its array (IEEE 1800-2023 7.8.6: the read is of a null
+    //    handle, which dv-solve refuses unless a guard rules it out).
+    //  * A 'foreach' over such an array, or nested 'foreach'es over arrays of handles of
+    //    which two are dynamic (a 'foreach' over an array of an object of a 'foreach' over an
+    //    array of handles), the body of each but the last that 'foreach' only: flattened
+    //    into a 'foreach' over hidden queues, one per object its body reads through the loop
+    //    variables (the handle there, null as above), and key queues, one per loop variable
+    //    it reads otherwise (its value), each element of each queue that of one iteration of
+    //    the 'foreach'es, in their order (IEEE 1800-2023 12.7.3). An iteration over an array
+    //    of a null handle has nothing to iterate.
+    // Each hidden slot takes the rand_mode() of the variable it is reached from; the handles
+    // after it must not have one. The objects stay reached through the class's own slots, so
+    // they are solved whether the constraints read them or not.
+
+    // If nodep selects an element of an array: the array, and in indexpr its index or key
+    static AstNodeExpr* selFromp(AstNodeExpr* nodep, AstNodeExpr** indexpr = nullptr) {
+        AstNodeExpr* indexp = nullptr;
+        AstNodeExpr* fromp = nullptr;
+        if (AstArraySel* const selp = VN_CAST(nodep, ArraySel)) {
+            indexp = selp->bitp();
+            fromp = selp->fromp();
+        } else if (AstAssocSel* const selp = VN_CAST(nodep, AssocSel)) {
+            indexp = selp->bitp();
+            fromp = selp->fromp();
+        } else if (AstCMethodHard* const atp = VN_CAST(nodep, CMethodHard)) {
+            if (atp->method() != VCMethod::ARRAY_AT || atp->pinsp()->nextp()) return nullptr;
+            indexp = atp->pinsp();
+            fromp = atp->fromp();
+        }
+        if (indexpr) *indexpr = indexp;
+        return fromp;
+    }
+    // If nodep is a path of rand class handles of this object, through rand class-handle
+    // members of objects (without a rand_mode()) and elements of arrays of them, to a handle
+    // or an array of them: its root, a slot member of this object's class; else nullptr
+    static AstVar* handlePathRootp(AstNodeExpr* nodep) {
+        while (true) {
+            if (AstNodeExpr* const fromp = selFromp(nodep)) {
+                nodep = fromp;
+            } else if (AstMemberRef* const selp = VN_CAST(nodep, MemberRef)) {
+                const AstVar* const varp = selp->varp();
+                const RandomizeMode mode = {.asUQuad = varp->user1()};
+                if (!varp->rand().isRandomizable() || varp->lifetime().isStatic()
+                    || !dvsHandleClassp(varp->dtypep()) || mode.usesMode) {
+                    return nullptr;
+                }
+                nodep = selp->fromp();
+            } else {
+                AstVarRef* const refp = VN_CAST(nodep, VarRef);
+                if (!refp || !refp->varp()->isClassMember() || dvsIsHiddenSlot(refp->varp())
+                    || !dvsIsSlotVar(refp->varp())) {
+                    return nullptr;
+                }
+                return refp->varp();
+            }
+        }
+    }
+    // Whether a select of an element of fromp, an array of class handles (or of arrays of
+    // them) on a handle path, is one no slot path expresses: of an associative array, or of
+    // a slot array of leaves (dvsIsLeafSlotArray) or an array of it
+    static bool isHiddenSelect(AstNodeExpr* fromp) {
+        if (VN_IS(fromp->dtypep()->skipRefp(), AssocArrayDType)) return true;
+        while (AstNodeExpr* const subp = selFromp(fromp)) fromp = subp;
+        return dvsIsLeafSlotArray(fromp->dtypep());
+    }
+    // Whether nodep reads a variable of varps
+    static bool readsVar(const AstNode* nodep, const std::set<const AstVar*>& varps) {
+        return nodep->exists([&](const AstNodeVarRef* refp) { return varps.count(refp->varp()); });
+    }
+    // The loop variables of a 'foreach'
+    static std::vector<AstVar*> loopVars(const AstConstraintForeach* nodep) {
+        std::vector<AstVar*> varps;
+        for (AstNode* elemp = nodep->headerp()->elementsp(); elemp; elemp = elemp->nextp()) {
+            if (AstVar* const varp = VN_CAST(elemp, Var)) varps.push_back(varp);
+        }
+        return varps;
+    }
+    // A new member of classp of dtypep, the next hidden name with prefix
+    AstVar* newHiddenMemberp(AstClass* classp, FileLine* flp, const std::string& prefix,
+                             AstNodeDType* dtypep) {
+        AstVar* const varp = new AstVar{
+            flp, VVarType::MEMBER, "__Vdvs_" + prefix + std::to_string(m_hiddenCount++), dtypep};
+        varp->user2p(classp);
+        classp->addMembersp(varp);
+        return varp;
+    }
+    static AstQueueDType* newQueueDTypep(FileLine* flp, AstNodeDType* elemDTypep) {
+        AstQueueDType* const queueDTypep = new AstQueueDType{flp, elemDTypep, nullptr};
+        v3Global.rootp()->typeTablep()->addTypesp(queueDTypep);
+        return queueDTypep;
+    }
+    // A statement, setting handle readings of valuep: if each handle valuep reads a member of
+    // is not null, setp(valuep), else setp(a null handle)
+    static AstNodeStmt* newNullSafep(AstNodeExpr* valuep,
+                                     const std::function<AstNodeStmt*(AstNodeExpr*)>& setp) {
+        FileLine* const flp = valuep->fileline();
+        std::vector<AstNodeExpr*> handleps;  // Outermost first
+        valuep->foreach([&](AstMemberRef* selp) { handleps.push_back(selp->fromp()); });
+        AstNodeStmt* stmtp = setp(valuep);
+        for (auto it = handleps.begin(); it != handleps.end(); ++it) {
+            AstNodeExpr* const handlep = *it;
+            stmtp = new AstIf{
+                flp,
+                new AstNeq{flp, handlep->cloneTree(false), new AstConst{flp, AstConst::Null{}}},
+                stmtp, setp(new AstConst{flp, AstConst::Null{}})};
+        }
+        return stmtp;
+    }
+    // Statements that add the iterations of the 'foreach'es of chain, from level, with
+    // varMap their loop variables in the statements, each running innerp() at the innermost
+    // level; an array read through a null handle has none
+    static AstNodeStmt* newChainLoopsp(const std::vector<AstConstraintForeach*>& chain,
+                                       size_t level, std::map<const AstVar*, AstVar*>& varMap,
+                                       const std::function<AstNodeStmt*()>& innerp) {
+        if (level == chain.size()) return innerp();
+        AstForeachHeader* const headerp = chain[level]->headerp();
+        FileLine* const flp = headerp->fileline();
+        AstNodeExpr* const fromp = newMappedp(headerp->fromp(), varMap);
+        AstNode* elemsp = nullptr;
+        for (AstNode* elemp = headerp->elementsp(); elemp; elemp = elemp->nextp()) {
+            if (AstVar* const varp = VN_CAST(elemp, Var)) {
+                AstVar* const newp = new AstVar{flp, VVarType::BLOCKTEMP, "__Vdvs_" + varp->name(),
+                                                varp->dtypep()};
+                varMap[varp] = newp;
+                elemsp = AstNode::addNext(elemsp, newp);
+            } else {
+                elemsp = AstNode::addNext(elemsp, new AstEmpty{flp});
+            }
+        }
+        AstNodeStmt* const bodyp = newChainLoopsp(chain, level + 1, varMap, innerp);
+        AstNodeStmt* stmtp = new AstForeach{flp, new AstForeachHeader{flp, fromp, elemsp}, bodyp};
+        // The handles the array is read through
+        std::vector<AstNodeExpr*> handleps;
+        fromp->foreach([&](AstMemberRef* selp) { handleps.push_back(selp->fromp()); });
+        for (AstNodeExpr* const handlep : handleps) {
+            stmtp = new AstIf{
+                flp,
+                new AstNeq{flp, handlep->cloneTree(false), new AstConst{flp, AstConst::Null{}}},
+                stmtp};
+        }
+        return stmtp;
+    }
+    // A copy of nodep, its references to variables of varMap to their values
+    static AstNodeExpr* newMappedp(AstNodeExpr* nodep,
+                                   const std::map<const AstVar*, AstVar*>& varMap) {
+        AstNodeExpr* const newp = nodep->cloneTree(false);
+        newp->foreach([&](AstNodeVarRef* refp) {
+            const auto it = varMap.find(refp->varp());
+            if (it != varMap.end()) refp->varp(it->second);
+        });
+        return newp;
+    }
+    // Add stmtp to the statements that set the hidden slots of constrp
+    void addHiddenFill(const AstConstraint* constrp, AstNodeStmt* stmtp) {
+        AstNodeStmt*& stmtspr = m_hiddenFills[constrp];
+        stmtspr = AstNode::addNext(stmtspr, stmtp);
+    }
+    // Add to taskp, the __Vdvs_part method of classp, the statements that set the hidden
+    // slots of the constraint blocks of classp
+    void addHiddenFills(AstClass* classp, AstTask* taskp) {
+        std::map<std::string, const AstConstraint*> blocks;  // As classSite()
+        classp->foreachMember(
+            [&](AstClass*, AstConstraint* constrp) { blocks[constrp->name()] = constrp; });
+        classp->foreachMember([&](AstClass*, AstConstraint* constrp) {
+            if (isClone(constrp) || blocks[constrp->name()] != constrp) return;
+            const auto it = m_hiddenFills.find(constrp);
+            if (it != m_hiddenFills.end()) { taskp->addStmtsp(it->second->cloneTree(true)); }
+        });
+    }
+    // Read the objects of the constraint block constrp of classp that no slot path reaches
+    // through hidden slots (see above)
+    void hideHandles(AstClass* classp, AstConstraint* constrp) {
+        std::set<const AstVar*> loopVarps;
+        hideIn(classp, constrp, constrp->itemsp(), loopVarps);
+    }
+    // Hide the handles of the items from itemsp on (see above), loopVarps the variables of
+    // the 'foreach'es around them
+    void hideIn(AstClass* classp, AstConstraint* constrp, AstNode* itemsp,
+                std::set<const AstVar*>& loopVarps) {
+        for (AstNode* itemp = itemsp; itemp;) {
+            AstNode* const nextp = itemp->nextp();
+            if (AstConstraintForeach* foreachp = VN_CAST(itemp, ConstraintForeach)) {
+                if (AstConstraintForeach* const newp
+                    = flattenForeach(classp, constrp, foreachp, loopVarps)) {
+                    foreachp = newp;
+                }
+                const std::vector<AstVar*> varps = loopVars(foreachp);
+                for (AstVar* const varp : varps) loopVarps.insert(varp);
+                hideIn(classp, constrp, foreachp->bodyp(), loopVarps);
+                for (AstVar* const varp : varps) loopVarps.erase(varp);
+            } else if (AstConstraintIf* const ifp = VN_CAST(itemp, ConstraintIf)) {
+                hideExpr(classp, constrp, ifp->condp(), loopVarps);
+                hideIn(classp, constrp, ifp->thensp(), loopVarps);
+                hideIn(classp, constrp, ifp->elsesp(), loopVarps);
+            } else {
+                hideExpr(classp, constrp, itemp, loopVarps);
+            }
+            itemp = nextp;
+        }
+    }
+    // Make each object that nodep, an item or expression of no 'foreach', reads through a
+    // hidden select at keys read before the call a hidden handle
+    void hideExpr(AstClass* classp, AstConstraint* constrp, AstNode* nodep,
+                  const std::set<const AstVar*>& loopVarps) {
+        // The outermost handles to hide
+        std::vector<AstNodeExpr*> handleps;
+        std::function<void(AstNode*)> find = [&](AstNode* np) {
+            AstNodeExpr* const exprp = VN_CAST(np, NodeExpr);
+            if (exprp && isHiddenHandle(exprp, loopVarps)) {
+                handleps.push_back(exprp);
+                return;
+            }
+            for (AstNode* const childp : {np->op1p(), np->op2p(), np->op3p(), np->op4p()}) {
+                for (AstNode* subp = childp; subp; subp = subp->nextp()) find(subp);
+            }
+        };
+        find(nodep);
+        for (AstNodeExpr* const handlep : handleps) {
+            FileLine* const flp = handlep->fileline();
+            AstVar* const varp = newHiddenMemberp(classp, flp, "hslot", handlep->dtypep());
+            dvsAddHiddenSlot(varp);
+            varp->user1(handlePathRootp(handlep)->user1());  // Its rand_mode()
+            addHiddenFill(constrp, newNullSafep(handlep->cloneTree(false), [&](AstNodeExpr* vp) {
+                              return new AstAssign{
+                                  flp, new AstVarRef{flp, classp, varp, VAccess::WRITE}, vp};
+                          }));
+            AstVarRef* const refp = new AstVarRef{flp, classp, varp, VAccess::READ};
+            refp->user1(false);
+            handlep->replaceWith(refp);
+            VL_DO_DANGLING(pushDeletep(handlep), handlep);
+        }
+    }
+    // Whether nodep is a class handle on a handle path (handlePathRootp) through a hidden
+    // select whose indices and keys are read before the call, and do not read loopVarps
+    static bool isHiddenHandle(AstNodeExpr* nodep, const std::set<const AstVar*>& loopVarps) {
+        if (!VN_IS(nodep->dtypep()->skipRefp(), ClassRefDType) || !selFromp(nodep)
+            || !handlePathRootp(nodep) || readsVar(nodep, loopVarps)) {
+            return false;
+        }
+        bool hidden = false;
+        for (AstNodeExpr* np = nodep; np;) {
+            AstNodeExpr* indexp = nullptr;
+            if (AstNodeExpr* const fromp = selFromp(np, &indexp)) {
+                if (indexp->user1()) return false;  // Random
+                // Or an element of an array of another object at an index read before the
+                // call, which no slot path selects (V3SolverDvsBuild hiddenSlot())
+                AstNodeExpr* arrayp = fromp;
+                while (AstNodeExpr* const subp = selFromp(arrayp)) arrayp = subp;
+                hidden = hidden || isHiddenSelect(fromp)
+                         || (!VN_IS(indexp, Const) && VN_IS(arrayp, MemberRef));
+                np = fromp;
+            } else if (AstMemberRef* const selp = VN_CAST(np, MemberRef)) {
+                np = selp->fromp();
+            } else {
+                np = nullptr;
+            }
+        }
+        return hidden;
+    }
+    // If the chain of 'foreach'es from nodep (see above) is flattened, replace it with the
+    // 'foreach' over hidden queues and return that; else nullptr
+    AstConstraintForeach* flattenForeach(AstClass* classp, AstConstraint* constrp,
+                                         AstConstraintForeach* nodep,
+                                         const std::set<const AstVar*>& loopVarps) {
+        // The chain: a 'foreach' over an array of handles on a handle path, the body of each
+        // but the last a 'foreach' over one read through the loop variables
+        std::vector<AstConstraintForeach*> chain;
+        std::set<const AstVar*> chainVarps;
+        size_t dynamics = 0;  // Over dynamic arrays, queues and associative arrays
+        bool hidden = false;  // Over an array a slot path does not express
+        for (AstConstraintForeach* foreachp = nodep; foreachp;) {
+            AstNodeExpr* const fromp = foreachp->headerp()->fromp();
+            if (!dvsHandleClassp(fromp->dtypep()) || !handlePathRootp(fromp)
+                || readsVar(fromp, loopVarps)
+                || (!chain.empty() && !readsVar(fromp, chainVarps))) {
+                break;
+            }
+            chain.push_back(foreachp);
+            for (AstVar* const varp : loopVars(foreachp)) chainVarps.insert(varp);
+            const AstNodeDType* const fromDTypep = fromp->dtypep()->skipRefp();
+            if (VN_IS(fromDTypep, DynArrayDType) || VN_IS(fromDTypep, QueueDType)
+                || VN_IS(fromDTypep, AssocArrayDType)) {
+                ++dynamics;
+            }
+            hidden = hidden || isHiddenSelect(fromp);
+            fromp->foreach([&](AstNodeExpr* exprp) {
+                if (AstNodeExpr* const subp = selFromp(exprp)) {
+                    hidden = hidden || isHiddenSelect(subp);
+                }
+            });
+            AstConstraintForeach* const innerp = VN_CAST(foreachp->bodyp(), ConstraintForeach);
+            foreachp = innerp && !innerp->nextp() ? innerp : nullptr;
+        }
+        if (chain.empty() || (!hidden && dynamics < 2) || loopVars(nodep).empty()) {
+            return nullptr;
+        }
+        // The objects the body reads through the loop variables: of each select that reads
+        // one, the handle it is, or that selects through it
+        AstNode* const bodyp = chain.back()->bodyp();
+        std::vector<AstNodeExpr*> handleps;
+        bool ok = true;
+        bodyp->foreachAndNext([&](AstNodeExpr* exprp) {
+            AstNodeExpr* indexp = nullptr;
+            if (!selFromp(exprp, &indexp) || !readsVar(indexp, chainVarps)) return;
+            AstNodeExpr* handlep = exprp;
+            while (handlep && !VN_IS(handlep->dtypep()->skipRefp(), ClassRefDType)) {
+                AstNodeExpr* const parentp = VN_CAST(handlep->backp(), NodeExpr);
+                handlep = parentp && selFromp(parentp) == handlep ? parentp : nullptr;
+            }
+            if (!handlep && !dvsHandleClassp(exprp->dtypep())) return;  // Not of handles
+            if (!handlep || !handlePathRootp(handlep) || readsVar(handlep, loopVarps)) {
+                ok = false;
+                return;
+            }
+            handleps.push_back(handlep);
+        });
+        if (!ok) return nullptr;
+        // Only the outermost: a handle selected through another is in it
+        std::vector<AstNodeExpr*> outers;
+        for (AstNodeExpr* const handlep : handleps) {
+            bool inner = false;
+            for (AstNodeExpr* const otherp : handleps) {
+                if (otherp == handlep) continue;
+                for (AstNode* np = handlep->backp(); np && !inner; np = np->backp()) {
+                    inner = np == otherp;
+                    if (VN_IS(np, NodeConstraintItem)) break;
+                }
+            }
+            if (!inner && std::find(outers.begin(), outers.end(), handlep) == outers.end()) {
+                outers.push_back(handlep);
+            }
+        }
+        for (AstNodeExpr* const handlep : outers) {
+            AstNodeExpr* indexp = nullptr;
+            for (AstNodeExpr* np = handlep; np;) {
+                if (AstNodeExpr* const fromp = selFromp(np, &indexp)) {
+                    if (indexp->user1()) return nullptr;  // A random index
+                    np = fromp;
+                } else if (AstMemberRef* const selp = VN_CAST(np, MemberRef)) {
+                    np = selp->fromp();
+                } else {
+                    np = nullptr;
+                }
+            }
+        }
+        // Iterated over a key queue if the body reads no object
+        if (outers.empty() && loopVars(chain.back()).empty()) return nullptr;
+        FileLine* const flp = nodep->fileline();
+        AstVar* const rootp = handlePathRootp(nodep->headerp()->fromp());
+        // The loop index of the new 'foreach'
+        AstVar* const indexp = loopVars(nodep).front()->cloneTree(false);
+        indexp->name("__Vdvs_k" + std::to_string(m_hiddenCount++));
+        if (indexp->childDTypep()) indexp->childDTypep()->unlinkFrBack()->deleteTree();
+        indexp->dtypep(nodep->findIntDType());
+        // A hidden queue per object read, the same for the same path
+        struct Queue final {
+            AstNodeExpr* exprp;  // The path, in the body
+            AstVar* varp;  // The queue
+        };
+        std::vector<Queue> queues;
+        std::map<AstNodeExpr*, AstVar*> queueOf;
+        for (AstNodeExpr* const handlep : outers) {
+            AstVar* varp = nullptr;
+            for (const Queue& queue : queues) {
+                if (queue.exprp->sameTree(handlep)) varp = queue.varp;
+            }
+            if (!varp) {
+                varp = newHiddenMemberp(classp, flp, "hqueue",
+                                        newQueueDTypep(flp, handlep->dtypep()));
+                dvsAddHiddenSlot(varp);
+                varp->user1(rootp->user1());  // Its rand_mode()
+                queues.push_back({handlep, varp});
+            }
+            queueOf[handlep] = varp;
+        }
+        // A key queue per loop variable read otherwise
+        std::map<const AstVar*, AstVar*> keyOf;
+        std::vector<std::pair<AstVar*, AstVar*>> keys;  // Loop variable, its queue
+        const auto keyQueuep = [&](AstVar* varp) {
+            AstVar*& keypr = keyOf[varp];
+            if (!keypr) {
+                keypr
+                    = newHiddenMemberp(classp, flp, "hkeys", newQueueDTypep(flp, varp->dtypep()));
+                keys.emplace_back(varp, keypr);
+            }
+            return keypr;
+        };
+        // The new body: each object its queue's element, each loop variable its key's
+        for (AstNodeExpr* const handlep : outers) {
+            AstVar* const queuep = queueOf.at(handlep);
+            AstCMethodHard* const atp = new AstCMethodHard{
+                handlep->fileline(), new AstVarRef{flp, classp, queuep, VAccess::READ},
+                VCMethod::ARRAY_AT, new AstVarRef{flp, indexp, VAccess::READ}};
+            atp->dtypep(handlep->dtypep());
+            atp->fromp()->user1(true);  // As a slot array: its elements' objects are solved
+            atp->user1(true);
+            handlep->replaceWith(atp);
+            // The path is kept with its queue, for its statements; another copy is deleted
+            bool kept = false;
+            for (const Queue& queue : queues) kept = kept || queue.exprp == handlep;
+            if (!kept) pushDeletep(handlep);
+        }
+        std::vector<AstNodeVarRef*> keyRefps;
+        bodyp->foreachAndNext([&](AstNodeVarRef* refp) {
+            if (chainVarps.count(refp->varp())) keyRefps.push_back(refp);
+        });
+        for (AstNodeVarRef* const refp : keyRefps) {
+            AstVar* const varp = refp->varp();
+            AstCMethodHard* const atp = new AstCMethodHard{
+                refp->fileline(), new AstVarRef{flp, classp, keyQueuep(varp), VAccess::READ},
+                VCMethod::ARRAY_AT, new AstVarRef{flp, indexp, VAccess::READ}};
+            atp->dtypep(varp->dtypep());
+            refp->replaceWith(atp);
+            VL_DO_DANGLING(pushDeletep(refp), refp);
+        }
+        // Over the first hidden queue, or with none a key queue
+        AstVar* domainp;
+        if (!queues.empty()) {
+            domainp = queues.front().varp;
+        } else {
+            domainp = keyQueuep(loopVars(chain.back()).front());
+        }
+        // The statements that set the queues, the paths and loop variables read through
+        // the loops of the statements
+        AstNodeStmt* fillsp = nullptr;
+        for (const Queue& queue : queues) {
+            AstCMethodHard* const clearp = new AstCMethodHard{
+                flp, new AstVarRef{flp, classp, queue.varp, VAccess::WRITE}, VCMethod::DYN_CLEAR};
+            clearp->dtypeSetVoid();
+            fillsp = AstNode::addNext(fillsp, clearp->makeStmt());
+        }
+        for (const auto& key : keys) {
+            AstCMethodHard* const clearp = new AstCMethodHard{
+                flp, new AstVarRef{flp, classp, key.second, VAccess::WRITE}, VCMethod::DYN_CLEAR};
+            clearp->dtypeSetVoid();
+            fillsp = AstNode::addNext(fillsp, clearp->makeStmt());
+        }
+        std::map<const AstVar*, AstVar*> varMap;
+        AstNodeStmt* const loopsp = newChainLoopsp(chain, 0, varMap, [&]() {
+            AstNodeStmt* stmtsp = nullptr;
+            for (const Queue& queue : queues) {
+                AstVar* const queuep = queue.varp;
+                stmtsp = AstNode::addNext(
+                    stmtsp,
+                    newNullSafep(newMappedp(queue.exprp, varMap), [&](AstNodeExpr* valuep) {
+                        AstCMethodHard* const pushp = new AstCMethodHard{
+                            flp, new AstVarRef{flp, classp, queuep, VAccess::WRITE},
+                            VCMethod::ARRAY_PUSH_BACK, valuep};
+                        pushp->dtypeSetVoid();
+                        return pushp->makeStmt();
+                    }));
+            }
+            for (const auto& key : keys) {
+                AstCMethodHard* const pushp = new AstCMethodHard{
+                    flp, new AstVarRef{flp, classp, key.second, VAccess::WRITE},
+                    VCMethod::ARRAY_PUSH_BACK,
+                    new AstVarRef{flp, varMap.at(key.first), VAccess::READ}};
+                pushp->dtypeSetVoid();
+                stmtsp = AstNode::addNext(stmtsp, pushp->makeStmt());
+            }
+            return stmtsp;
+        });
+        // In a block, whose variables V3Begin moves to the method
+        fillsp = AstNode::addNext(fillsp,
+                                  new AstBegin{flp, "__Vdvs_" + domainp->name(), loopsp, true});
+        addHiddenFill(constrp, fillsp);
+        // The paths moved into the statements; the 'foreach'es replaced
+        for (const Queue& queue : queues) pushDeletep(queue.exprp);
+        AstNode* const newBodyp = bodyp->unlinkFrBackWithNext();
+        AstConstraintForeach* const newp = new AstConstraintForeach{
+            flp,
+            new AstForeachHeader{flp, new AstVarRef{flp, classp, domainp, VAccess::READ}, indexp},
+            VN_AS(newBodyp, NodeConstraintItem), nodep->isSoft()};
+        newp->headerp()->fromp()->user1(!queues.empty());
+        nodep->replaceWith(newp);
+        VL_DO_DANGLING(pushDeletep(nodep), nodep);
+        return newp;
+    }
+
     // A class handle, or a fixed-size unpacked array of them (a dynamic array of them is a
     // random variable: its size)
     static bool isHandle(const AstNode* nodep) {
@@ -961,7 +1503,10 @@ private:
         }
         if (VN_IS(nodep, Arg)) return dependent;  // Of a function call
         if (!VN_IS(nodep, NodeExpr)) return false;
-        if (VN_IS(nodep, NodeVarRef)) {
+        if (VN_IS(nodep, AssocSel) && VN_IS(nodep->dtypep()->skipRefp(), ClassRefDType)) {
+            // An object of an associative array, whose size is not random
+            dependent = false;
+        } else if (VN_IS(nodep, NodeVarRef)) {
             dependent = nodep->user1() && !isHandle(nodep);
         } else if (const AstMemberRef* const selp = VN_CAST(nodep, MemberRef)) {
             // A random member of a random object, or of the 'item' of a reduction, or of an

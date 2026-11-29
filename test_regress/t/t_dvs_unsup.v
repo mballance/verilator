@@ -173,11 +173,6 @@ class Other;
   endfunction
 endclass
 
-class HandleArray;
-  rand Sub arr[int];
-  constraint c {arr[0].v < 3;}
-endclass
-
 class HandleIndex;
   rand bit k;
   rand Sub arr[2];
@@ -619,7 +614,6 @@ module t;
     Locator a39;
     NestedElem a40;
     FuncWith a41;
-    HandleArray a42;
     OtherDyn a43;
     Clones a44;
     ManyHandles a45;
@@ -733,8 +727,6 @@ module t;
     void'(a40.randomize());
     a41 = new;
     void'(a41.randomize() with {{72'd0, x} == f(y);});
-    a42 = new;
-    void'(a42.randomize());
     a43 = new;
     void'(a43.randomize());
     a44 = new;

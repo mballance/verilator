@@ -439,6 +439,7 @@ struct VlDvsPart final {
     std::vector<dvs_ref_t> refs;  // Of each problem variable
     std::vector<VlDvsArray> arrays;  // Of each problem array but the slot arrays
     std::vector<VlDvsSlot> slots;
+    std::vector<VlDvsRandcHistBase*> randcs;  // The randc histories of its variables
 };
 
 // The parts of one solve across objects, the first the object randomized
@@ -452,11 +453,49 @@ thread_local std::vector<VlDvsPartsContext> t_dvsPartsStack;
 
 }  // namespace
 
+std::vector<VlDvsRandcHistBase*>& vlDvsRandcPending() {
+    static thread_local std::vector<VlDvsRandcHistBase*> t_pending;
+    return t_pending;
+}
+
+// After a solve, add the value of each randc variable solved to its cycle: of the parts
+// reached from the first through active slots, those dv-solve solved
+static void vlDvsPushRandcs(const VlDvsPartsContext& context) {
+    std::vector<bool> reached(context.parts.size());
+    std::vector<size_t> todo{0};
+    reached[0] = true;
+    const auto reach = [&](const void* objp) {
+        if (!objp) return;
+        const auto it = context.index.find(objp);
+        if (it == context.index.end() || reached[it->second]) return;
+        reached[it->second] = true;
+        todo.push_back(it->second);
+    };
+    while (!todo.empty()) {
+        const VlDvsPart& part = context.parts[todo.back()];
+        todo.pop_back();
+        for (VlDvsRandcHistBase* const histp : part.randcs) histp->push();
+        for (size_t k = 0; k < part.slots.size(); ++k) {
+            if ((part.inactive >> k) & 1) continue;
+            const VlDvsSlot& vslot = part.slots[k];
+            if (!vslot.queuep) {
+                reach(vslot.objp);
+                continue;
+            }
+            const size_t n = vslot.size(vslot.queuep);
+            for (size_t e = 0; e < n; ++e) reach(vslot.elem(vslot.queuep, e));
+        }
+    }
+}
+
 void VlDvsParts::begin() { t_dvsPartsStack.emplace_back(); }
 
 bool VlDvsParts::add(const void* objp, const char* text, QData inactive, void* const* varps,
                      size_t nVarps, const VlDvsArray* arrays, size_t nArrays,
                      const VlDvsSlot* slots, size_t nSlots) {
+    // The randc histories of the arguments, taken whether or not the part is added
+    std::vector<VlDvsRandcHistBase*> randcs;
+    randcs.swap(vlDvsRandcPending());
     VlDvsPartsContext& context = t_dvsPartsStack.back();
     if (!context.index.emplace(objp, context.parts.size()).second) return false;
     VlDvsHandles::Site& site = VlDvsHandles::instance().site(text);
@@ -466,7 +505,8 @@ bool VlDvsParts::add(const void* objp, const char* text, QData inactive, void* c
                    inactive,
                    VlDvsHandles::refs(site.m_problem, varps, nVarps),
                    std::vector<VlDvsArray>(arrays, arrays + nArrays),
-                   std::vector<VlDvsSlot>(slots, slots + nSlots)};
+                   std::vector<VlDvsSlot>(slots, slots + nSlots),
+                   std::move(randcs)};
     // Slot arrays and import arrays are passed no argument
     size_t nSlotArrays = 0;
     for (uint32_t i = 0; i < dvs_handle_n_arrays(handle.m_handlep); ++i) {
@@ -487,125 +527,143 @@ bool VlDvsParts::solve(VlRNG& rng) {
     VlDvsHandles& handles = VlDvsHandles::instance();
     const VerilatedLockGuard lock{handles.partsMutex()};
     const size_t nParts = context.parts.size();
-    std::vector<dvs_part_t> parts(nParts);
-    std::vector<std::vector<dvs_slot_t>> slots(nParts);
-    std::deque<std::vector<dvs_slot_t>> elems;  // Of each slot array
-    std::vector<std::vector<dvs_array_ref_t>> arrayRefs(nParts);
-    // Of each problem array: its argument, or for a slot array nullptr and its slot, or for an
-    // import array neither (its ref is {nullptr, 0}: dv-solve reads the exporter's)
-    std::vector<std::vector<std::pair<const VlDvsArray*, const VlDvsSlot*>>> arrayArgs(nParts);
     std::vector<const VlDvsProblem*> problems;
-    bool hasArrays = false;
-    for (size_t i = 0; i < nParts; ++i) {
-        const VlDvsPart& part = context.parts[i];
-        for (size_t k = 0; k < part.slots.size(); ++k) {
-            const VlDvsSlot& vslot = part.slots[k];
-            // The object of a non-null handle added its part after this one
-            const auto slotOf = [&](const void* objp) {
-                dvs_slot_t slot{};
-                if (objp) {
-                    slot.state = (part.inactive >> k) & 1 ? DVS_SLOT_INACTIVE : DVS_SLOT_ACTIVE;
-                    slot.child = &parts[context.index.at(objp)];
-                }
-                return slot;
-            };
-            if (!vslot.queuep) {
-                slots[i].push_back(slotOf(vslot.objp));
-                continue;
-            }
-            elems.emplace_back();
-            for (size_t e = 0; e < vslot.size(vslot.queuep); ++e) {
-                elems.back().push_back(slotOf(vslot.elem(vslot.queuep, e)));
-            }
-            slots[i].push_back(dvs_slot_t{0, static_cast<uint32_t>(elems.back().size()), nullptr,
-                                          elems.back().data()});
-        }
-        dvs_handle_t* const handlep = part.handlep->m_handlep;
-        auto argIt = part.arrays.begin();
-        for (uint32_t a = 0; a < dvs_handle_n_arrays(handlep); ++a) {
-            if (vlDvsArrayImport(handlep, a)) {
-                arrayRefs[i].push_back({nullptr, 0, 0});
-                arrayArgs[i].emplace_back(nullptr, nullptr);
-                continue;
-            }
-            const uint32_t k = dvs_handle_array_slot(handlep, a);
-            const VlDvsArray* const arrayp = k == DVS_NO_SLOT ? &*argIt++ : nullptr;
-            const VlDvsSlot* const slotp = arrayp ? nullptr : &part.slots[k];
-            arrayRefs[i].push_back({nullptr,
-                                    static_cast<uint32_t>(arrayp ? arrayp->size(arrayp->queuep)
-                                                                 : slotp->size(slotp->queuep)),
-                                    0});
-            arrayArgs[i].emplace_back(arrayp, slotp);
-            hasArrays = true;
-        }
-        parts[i].handle = part.handlep->m_handlep;
-        parts[i].refs = part.refs.data();
-        parts[i].arrays = arrayRefs[i].data();
-        parts[i].slots = slots[i].data();
-        problems.push_back(part.problemp);
-    }
-    // dv-solve takes a seed of 0 as deterministic, without diversity sampling
-    uint64_t seed = rng.rand64();
-    if (VL_UNLIKELY(!seed)) seed = 1;
-    // As VlDvsSite::solve: the sizes first, then the elements, written back on success only
-    int result = hasArrays ? dvs_randomize_parts_sizes(&parts[0], seed) : DVS_RANDOMIZE_OK;
-    // A slot array's new size is that of each slot array of the same queue: a site part's
-    // mirror of the object's
-    std::map<const void*, uint32_t> newSizes;
-    for (int pass = 0; pass < 2; ++pass) {
+    uint64_t seed = 0;
+    int result = DVS_RANDOMIZE_OK;
+    // An unsatisfied call ends the cycles of the randc variables solved across objects
+    // (VlDvsRandcHist), and is solved once more if a cycle took a value, as dv-solve
+    // does for the randc variables of a problem solved alone
+    for (int attempt = 0;; ++attempt) {
+        problems.clear();
+        std::vector<dvs_part_t> parts(nParts);
+        std::vector<std::vector<dvs_slot_t>> slots(nParts);
+        std::deque<std::vector<dvs_slot_t>> elems;  // Of each slot array
+        std::vector<std::vector<dvs_array_ref_t>> arrayRefs(nParts);
+        // Of each problem array: its argument, or for a slot array nullptr and its slot, or for an
+        // import array neither (its ref is {nullptr, 0}: dv-solve reads the exporter's)
+        std::vector<std::vector<std::pair<const VlDvsArray*, const VlDvsSlot*>>> arrayArgs(nParts);
+        bool hasArrays = false;
         for (size_t i = 0; i < nParts; ++i) {
+            const VlDvsPart& part = context.parts[i];
+            for (size_t k = 0; k < part.slots.size(); ++k) {
+                const VlDvsSlot& vslot = part.slots[k];
+                // The object of a non-null handle added its part after this one
+                const auto slotOf = [&](const void* objp) {
+                    dvs_slot_t slot{};
+                    if (objp) {
+                        slot.state
+                            = (part.inactive >> k) & 1 ? DVS_SLOT_INACTIVE : DVS_SLOT_ACTIVE;
+                        slot.child = &parts[context.index.at(objp)];
+                    }
+                    return slot;
+                };
+                if (!vslot.queuep) {
+                    slots[i].push_back(slotOf(vslot.objp));
+                    continue;
+                }
+                elems.emplace_back();
+                const size_t nElems = vslot.size(vslot.queuep);
+                for (size_t e = 0; e < nElems; ++e) {
+                    elems.back().push_back(slotOf(vslot.elem(vslot.queuep, e)));
+                }
+                slots[i].push_back(dvs_slot_t{0, static_cast<uint32_t>(elems.back().size()),
+                                              nullptr, elems.back().data()});
+            }
+            dvs_handle_t* const handlep = part.handlep->m_handlep;
+            auto argIt = part.arrays.begin();
+            for (uint32_t a = 0; a < dvs_handle_n_arrays(handlep); ++a) {
+                if (vlDvsArrayImport(handlep, a)) {
+                    arrayRefs[i].push_back({nullptr, 0, 0});
+                    arrayArgs[i].emplace_back(nullptr, nullptr);
+                    continue;
+                }
+                const uint32_t k = dvs_handle_array_slot(handlep, a);
+                const VlDvsArray* const arrayp = k == DVS_NO_SLOT ? &*argIt++ : nullptr;
+                const VlDvsSlot* const slotp = arrayp ? nullptr : &part.slots[k];
+                arrayRefs[i].push_back({nullptr,
+                                        static_cast<uint32_t>(arrayp ? arrayp->size(arrayp->queuep)
+                                                                     : slotp->size(slotp->queuep)),
+                                        0});
+                arrayArgs[i].emplace_back(arrayp, slotp);
+                hasArrays = true;
+            }
+            parts[i].handle = part.handlep->m_handlep;
+            parts[i].refs = part.refs.data();
+            parts[i].arrays = arrayRefs[i].data();
+            parts[i].slots = slots[i].data();
+            problems.push_back(part.problemp);
+        }
+        // dv-solve takes a seed of 0 as deterministic, without diversity sampling
+        seed = rng.rand64();
+        if (VL_UNLIKELY(!seed)) seed = 1;
+        // As VlDvsSite::solve: the sizes first, then the elements, written back on success only
+        result = hasArrays ? dvs_randomize_parts_sizes(&parts[0], seed) : DVS_RANDOMIZE_OK;
+        // A slot array's new size is that of each slot array of the same queue: a site part's
+        // mirror of the object's
+        std::map<const void*, uint32_t> newSizes;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (size_t i = 0; i < nParts; ++i) {
+                for (size_t j = 0; j < arrayArgs[i].size(); ++j) {
+                    const VlDvsSlot* const slotp = arrayArgs[i][j].second;
+                    if (!slotp) continue;
+                    uint32_t& n = arrayRefs[i][j].n_elems;
+                    if (pass && newSizes.count(slotp->queuep)) {
+                        n = newSizes[slotp->queuep];
+                    } else if (!pass && n != slotp->size(slotp->queuep)) {
+                        newSizes[slotp->queuep] = n;
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < nParts; ++i) {
+            std::vector<std::pair<const VlDvsArray*, uint32_t*>> sized;
             for (size_t j = 0; j < arrayArgs[i].size(); ++j) {
-                const VlDvsSlot* const slotp = arrayArgs[i][j].second;
-                if (!slotp) continue;
-                uint32_t& n = arrayRefs[i][j].n_elems;
-                if (pass && newSizes.count(slotp->queuep)) {
-                    n = newSizes[slotp->queuep];
-                } else if (!pass && n != slotp->size(slotp->queuep)) {
-                    newSizes[slotp->queuep] = n;
-                }
+                sized.emplace_back(arrayArgs[i][j].first, &arrayRefs[i][j].n_elems);
             }
+            vlDvsDeriveSizes(sized);
         }
-    }
-    for (size_t i = 0; i < nParts; ++i) {
-        std::vector<std::pair<const VlDvsArray*, uint32_t*>> sized;
-        for (size_t j = 0; j < arrayArgs[i].size(); ++j) {
-            sized.emplace_back(arrayArgs[i][j].first, &arrayRefs[i][j].n_elems);
-        }
-        vlDvsDeriveSizes(sized);
-    }
-    std::vector<std::vector<std::vector<uint8_t>>> datas(nParts);
-    for (size_t i = 0; i < nParts && result == DVS_RANDOMIZE_OK; ++i) {
-        for (size_t j = 0; j < arrayArgs[i].size(); ++j) {
-            const VlDvsArray* const arrayp = arrayArgs[i][j].first;
-            datas[i].emplace_back(arrayp ? arrayRefs[i][j].n_elems * arrayp->elemBytes + 1 : 0);
-            if (!arrayp) continue;
-            arrayp->read(arrayp->queuep, datas[i][j].data(), arrayRefs[i][j].n_elems);
-            arrayRefs[i][j].data = datas[i][j].data();
-        }
-    }
-    if (result == DVS_RANDOMIZE_OK) result = dvs_randomize_parts(&parts[0], seed);
-    if (result == DVS_RANDOMIZE_OK) {
-        for (size_t i = 0; i < nParts; ++i) {
-            // The outer size of a nested array first, as it resizes it
+        std::vector<std::vector<std::vector<uint8_t>>> datas(nParts);
+        for (size_t i = 0; i < nParts && result == DVS_RANDOMIZE_OK; ++i) {
             for (size_t j = 0; j < arrayArgs[i].size(); ++j) {
                 const VlDvsArray* const arrayp = arrayArgs[i][j].first;
-                if (arrayp && arrayp->outer) {
-                    arrayp->write(arrayp->queuep, datas[i][j].data(), arrayRefs[i][j].n_elems);
-                }
+                datas[i].emplace_back(arrayp ? arrayRefs[i][j].n_elems * arrayp->elemBytes + 1
+                                             : 0);
+                if (!arrayp) continue;
+                arrayp->read(arrayp->queuep, datas[i][j].data(), arrayRefs[i][j].n_elems);
+                arrayRefs[i][j].data = datas[i][j].data();
             }
-            for (size_t j = 0; j < arrayArgs[i].size(); ++j) {
-                const VlDvsArray* const arrayp = arrayArgs[i][j].first;
-                const VlDvsSlot* const slotp = arrayArgs[i][j].second;
-                if (arrayp && arrayp->outer) continue;
-                if (arrayp) {
-                    arrayp->write(arrayp->queuep, datas[i][j].data(), arrayRefs[i][j].n_elems);
-                } else if (slotp && arrayRefs[i][j].n_elems != slotp->size(slotp->queuep)) {
-                    // Resized at the back, new handles null (IEEE 1800-2023 7.5.1, 7.10)
-                    slotp->resize(slotp->queuep, arrayRefs[i][j].n_elems);
+        }
+        if (result == DVS_RANDOMIZE_OK) result = dvs_randomize_parts(&parts[0], seed);
+        if (result == DVS_RANDOMIZE_OK) {
+            for (size_t i = 0; i < nParts; ++i) {
+                // The outer size of a nested array first, as it resizes it
+                for (size_t j = 0; j < arrayArgs[i].size(); ++j) {
+                    const VlDvsArray* const arrayp = arrayArgs[i][j].first;
+                    if (arrayp && arrayp->outer) {
+                        arrayp->write(arrayp->queuep, datas[i][j].data(), arrayRefs[i][j].n_elems);
+                    }
+                }
+                for (size_t j = 0; j < arrayArgs[i].size(); ++j) {
+                    const VlDvsArray* const arrayp = arrayArgs[i][j].first;
+                    const VlDvsSlot* const slotp = arrayArgs[i][j].second;
+                    if (arrayp && arrayp->outer) continue;
+                    if (arrayp) {
+                        arrayp->write(arrayp->queuep, datas[i][j].data(), arrayRefs[i][j].n_elems);
+                    } else if (slotp && arrayRefs[i][j].n_elems != slotp->size(slotp->queuep)) {
+                        // Resized at the back, new handles null (IEEE 1800-2023 7.5.1, 7.10)
+                        slotp->resize(slotp->queuep, arrayRefs[i][j].n_elems);
+                    }
                 }
             }
         }
+        if (result != DVS_RANDOMIZE_UNSAT || attempt) break;
+        bool cycled = false;
+        for (const VlDvsPart& part : context.parts) {
+            for (VlDvsRandcHistBase* const histp : part.randcs) cycled |= histp->clear();
+        }
+        if (!cycled) break;
     }
+    if (result == DVS_RANDOMIZE_OK) vlDvsPushRandcs(context);
     VlDvsHandles::Handle& root = *context.parts[0].handlep;
     handles.log(nullptr, nullptr, 0, 0, seed, result, nParts);
     if (result == DVS_RANDOMIZE_NULL) {

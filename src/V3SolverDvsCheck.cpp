@@ -1143,9 +1143,19 @@ class DvsCheckVisitor final : public VNVisitorConst {
                 return;
             }
             const AstVarRef* const refp = VN_CAST(fromp, VarRef);
-            const bool rand = refp && refp->varp()->rand().isRandomizable();
+            const bool rand
+                = refp && (refp->varp()->rand().isRandomizable() || dvsIsHiddenSlot(refp->varp()));
             // An array of class handles of this object is a slot array: its handles' objects
             const bool slots = rand && dvsIsSlotArray(fromp->dtypep());
+            // An associative array of them, or an array of arrays of them, is iterated
+            // through hidden slots (V3SolverDvs hideHandles())
+            if (slots && dvsIsLeafSlotArray(fromp->dtypep())) {
+                unsupported(nodep, "'foreach' over "
+                                       + fromp->dtypep()->skipRefp()->prettyDTypeNameQ()
+                                       + " whose body reads its objects other than through"
+                                         " the loop variables");
+                return;
+            }
             const AstMemberRef* const importp = VN_CAST(fromp, MemberRef);
             if (rand) {
                 if (!slots) checkRandVar(refp, refp->varp());
@@ -1223,7 +1233,7 @@ class DvsCheckVisitor final : public VNVisitorConst {
     void visit(AstNodeExpr* nodep) override {
         AstCMethodHard* const nullp = dvsSlotNullComparep(nodep);
         if (nullp && VN_IS(nullp->fromp(), VarRef)
-            && VN_AS(nullp->fromp(), VarRef)->varp()->rand().isRandomizable()) {
+            && dvsIsSlotVar(VN_AS(nullp->fromp(), VarRef)->varp())) {
             return;  // An element of a slot array
         }
         if ((nodep->user1() || readsLoopIndex(nodep)) && checkNested(nodep)) return;
