@@ -69,7 +69,7 @@ struct VlDvsSlot final {
 /// the object starts new cycles.
 class VlDvsRandc final {
 public:
-    struct Handles;  // The handles of the object, by problem image
+    struct Handles;  // The handles of the object, by problem text
 
 private:
     Handles* m_handlesp = nullptr;  // Opened on the first solve
@@ -85,21 +85,20 @@ public:
 //=============================================================================
 // VlDvsSite
 
-/// Solving of the dv-solve problems of a model. Each randomize site is a problem
-/// image, a constant of the generated model, and it is opened on its first solve.
+/// Solving of the dv-solve problems of a model. Each randomize site is a problem in
+/// dv-solve's text form, a string literal of the generated model, which also gives the
+/// location and source of the site's constraints. It is parsed on the first solve of the
+/// site, and kept by the address of the text.
 class VlDvsSite final {
 public:
-    /// Solve the problem 'imagep' of 'size' bytes once, seeded from 'rng'. The variables of
-    /// the problem are at varps, in order; infos[i] holds the width of variable i in bits
-    /// 30:0, and bit 31 is set if it is signed. A variable wider than 64 bits takes one entry
-    /// of varps per 32-bit word (VlDvsVars), the first its address. 'constraints' holds the
-    /// location of the site, then the location and source text of each hard constraint,
-    /// 'nConstraints' strings in all. Array i of the problem is arrays[i], of nArrays. On success
-    /// write the random variables and return true; otherwise write nothing, warn, and return
-    /// false. If randcp is not nullptr, the problem is solved on the object's handle of it, which
-    /// keeps the object's randc cycles; else on one handle of the model.
-    static bool solve(VlRNG& rng, const CData* imagep, size_t size, const IData* infos,
-                      const std::string* constraints, size_t nConstraints, void* const* varps,
+    /// Solve the problem of 'text' once, seeded from 'rng'. The variables of the problem are
+    /// at varps, in order, nVarps entries: a variable wider than 64 bits takes one entry per
+    /// 32-bit word (VlDvsVars), the first its address. Array i of the problem is arrays[i], of
+    /// nArrays. On success write the random variables and return true; otherwise write
+    /// nothing, warn, and return false. If randcp is not nullptr, the problem is solved on the
+    /// object's handle of it, which keeps the object's randc cycles; else on one handle of the
+    /// model.
+    static bool solve(VlRNG& rng, const char* text, void* const* varps, size_t nVarps,
                       const VlDvsArray* arrays, size_t nArrays, VlDvsRandc* randcp = nullptr);
 };
 
@@ -114,13 +113,12 @@ public:
     /// Solves nest, a solve of another object may start before this one is solved.
     static void begin();
     /// Add the part of the object at objp, unless it is added already; return if it was
-    /// added. The arguments are as for VlDvsSite::solve, except that variable i of the
-    /// problem is not passed if bit 30 of infos[i] is set (an import), the arrays are those
-    /// that are not slot arrays, and slot k of the part is slots[k], inactive (each element
-    /// of a slot array) if bit k of 'inactive' is set.
-    static bool add(const void* objp, const CData* imagep, size_t size, const IData* infos,
-                    const std::string* constraints, size_t nConstraints, QData inactive,
-                    void* const* varps, size_t nVarps, const VlDvsArray* arrays, size_t nArrays,
+    /// added. The arguments are as for VlDvsSite::solve, except that an import of the
+    /// problem is passed no variable, the arrays are those that are not slot arrays or
+    /// imports, and slot k of the part is slots[k], inactive (each element of a slot array)
+    /// if bit k of 'inactive' is set.
+    static bool add(const void* objp, const char* text, QData inactive, void* const* varps,
+                    size_t nVarps, const VlDvsArray* arrays, size_t nArrays,
                     const VlDvsSlot* slots, size_t nSlots);
     /// Solve the parts added since begin(), the first the object randomized, seeded from
     /// 'rng'; as VlDvsSite::solve.
@@ -137,7 +135,7 @@ struct VlDvsVars final {
     static void addrs(T_Var& var, void**& varpr, VlDvsArray*&, VlDvsSlot*&) { *varpr++ = &var; }
 };
 /// A value wider than 64 bits is one entry per 32-bit word, least significant first: one
-/// variable each, or one variable of all the words (its infos width over 64)
+/// variable each, or one variable of all the words (a problem variable over 64 bits)
 template <std::size_t N_Words>
 struct VlDvsVars<VlWide<N_Words>> final {
     static constexpr std::size_t count = N_Words;
@@ -859,13 +857,10 @@ constexpr std::size_t vlDvsSlots() {
 }
 
 /// Solve the problem of a randomize site, see VlDvsSite::solve
-template <std::size_t N_Image, std::size_t N_Infos, std::size_t N_Constraints, typename... T_Vars>
-bool vlDvsSolve(VlRNG& rng, VlDvsRandc* randcp, const VlUnpacked<CData, N_Image>& image,
-                const VlUnpacked<IData, N_Infos>& infos,
-                const VlUnpacked<std::string, N_Constraints>& constraints, T_Vars&&... vars) {
+template <typename... T_Vars>
+bool vlDvsSolve(VlRNG& rng, VlDvsRandc* randcp, const char* text, T_Vars&&... vars) {
     // An entry per variable, or per 32-bit word of one wider than 64 bits
     constexpr std::size_t nVars = vlDvsCount<T_Vars...>();
-    static_assert(nVars >= N_Infos, "An entry per variable at least");
     static_assert(vlDvsSlots<T_Vars...>() == 0, "No slots");
     constexpr std::size_t nArrays = vlDvsArrays<T_Vars...>();
     void* varps[nVars + 1];  // + 1: no zero-length arrays
@@ -876,15 +871,11 @@ bool vlDvsSolve(VlRNG& rng, VlDvsRandc* randcp, const VlUnpacked<CData, N_Image>
     // Braced initializers are evaluated in order, so arguments fill varps and arrays in order
     (void)std::initializer_list<int>{
         (VlDvsVars<typename std::decay<T_Vars>::type>::addrs(vars, varpr, arrayr, slotr), 0)...};
-    return VlDvsSite::solve(rng, image.data(), N_Image, infos.data(), constraints.data(),
-                            N_Constraints, varps, arrays, nArrays, randcp);
+    return VlDvsSite::solve(rng, text, varps, nVars, arrays, nArrays, randcp);
 }
-template <std::size_t N_Image, std::size_t N_Infos, std::size_t N_Constraints, typename... T_Vars>
-bool VL_DVS_SOLVE_RNG(VlRNG& rng, const VlUnpacked<CData, N_Image>& image,
-                      const VlUnpacked<IData, N_Infos>& infos,
-                      const VlUnpacked<std::string, N_Constraints>& constraints,
-                      T_Vars&&... vars) {
-    return vlDvsSolve(rng, nullptr, image, infos, constraints, vars...);
+template <typename... T_Vars>
+bool VL_DVS_SOLVE_RNG(VlRNG& rng, const char* text, T_Vars&&... vars) {
+    return vlDvsSolve(rng, nullptr, text, vars...);
 }
 
 /// Solve the problem of a randomize site of a class, using the RNG of the object
@@ -895,24 +886,18 @@ bool VL_DVS_SOLVE_RNG(VlRNG& rng, const VlUnpacked<CData, N_Image>& image,
 
 /// Solve the problem of a std::randomize() with {...} site, seeded from the generator of
 /// std::randomize() 'stdrand'
-template <std::size_t N_Image, std::size_t N_Infos, std::size_t N_Constraints, typename... T_Vars>
-bool VL_DVS_SOLVE_STD(VlStdRandomizer& stdrand, const VlUnpacked<CData, N_Image>& image,
-                      const VlUnpacked<IData, N_Infos>& infos,
-                      const VlUnpacked<std::string, N_Constraints>& constraints,
-                      T_Vars&&... vars) {
+template <typename... T_Vars>
+bool VL_DVS_SOLVE_STD(VlStdRandomizer& stdrand, const char* text, T_Vars&&... vars) {
     QData seed;
     stdrand.basicStdRandomization(seed, VL_QUADSIZE);
     VlRNG rng{seed};
-    return VL_DVS_SOLVE_RNG(rng, image, infos, constraints, vars...);
+    return VL_DVS_SOLVE_RNG(rng, text, vars...);
 }
 
 /// Add the part of the object at objp, see VlDvsParts::add; the arguments are its variables
 /// (but its imports), arrays and slots
-template <std::size_t N_Image, std::size_t N_Infos, std::size_t N_Constraints, typename... T_Vars>
-bool vlDvsAddPart(const void* objp, const VlUnpacked<CData, N_Image>& image,
-                  const VlUnpacked<IData, N_Infos>& infos,
-                  const VlUnpacked<std::string, N_Constraints>& constraints, QData inactive,
-                  T_Vars&&... vars) {
+template <typename... T_Vars>
+bool vlDvsAddPart(const void* objp, const char* text, QData inactive, T_Vars&&... vars) {
     constexpr std::size_t nVars = vlDvsCount<T_Vars...>();
     constexpr std::size_t nArrays = vlDvsArrays<T_Vars...>();
     constexpr std::size_t nSlots = vlDvsSlots<T_Vars...>();
@@ -924,31 +909,23 @@ bool vlDvsAddPart(const void* objp, const VlUnpacked<CData, N_Image>& image,
     VlDvsSlot* slotr = slots;
     (void)std::initializer_list<int>{
         (VlDvsVars<typename std::decay<T_Vars>::type>::addrs(vars, varpr, arrayr, slotr), 0)...};
-    return VlDvsParts::add(objp, image.data(), N_Image, infos.data(), constraints.data(),
-                           N_Constraints, inactive, varps, nVars, arrays, nArrays, slots, nSlots);
+    return VlDvsParts::add(objp, text, inactive, varps, nVars, arrays, nArrays, slots, nSlots);
 }
 
 /// Add the part of the object 'self', see vlDvsAddPart
-template <std::size_t N_Image, std::size_t N_Infos, std::size_t N_Constraints, typename T_Class,
-          typename... T_Vars>
-bool VL_DVS_PART(const VlUnpacked<CData, N_Image>& image, const VlUnpacked<IData, N_Infos>& infos,
-                 const VlUnpacked<std::string, N_Constraints>& constraints,
-                 const VlClassRef<T_Class>& self, QData inactive, T_Vars&&... vars) {
-    return vlDvsAddPart(dynamic_cast<const void*>(self.operator->()), image, infos, constraints,
-                        inactive, vars...);
+template <typename T_Class, typename... T_Vars>
+bool VL_DVS_PART(const char* text, const VlClassRef<T_Class>& self, QData inactive,
+                 T_Vars&&... vars) {
+    return vlDvsAddPart(dynamic_cast<const void*>(self.operator->()), text, inactive, vars...);
 }
 
 /// Add the site part of a randomize() with {...} on the object 'target', its slot 0, see
 /// vlDvsAddPart. Its site is its identity, as it is no object. Its other slots are the slot
 /// arrays of the object it iterates, inactive: the object's own reach their objects.
-template <std::size_t N_Image, std::size_t N_Infos, std::size_t N_Constraints, typename T_Class,
-          typename... T_Vars>
-void VL_DVS_SITE_PART(const VlUnpacked<CData, N_Image>& image,
-                      const VlUnpacked<IData, N_Infos>& infos,
-                      const VlUnpacked<std::string, N_Constraints>& constraints,
-                      const VlClassRef<T_Class>& target, T_Vars&&... vars) {
+template <typename T_Class, typename... T_Vars>
+void VL_DVS_SITE_PART(const char* text, const VlClassRef<T_Class>& target, T_Vars&&... vars) {
     VlClassRef<T_Class> slot = target;
-    vlDvsAddPart(image.data(), image, infos, constraints, ~QData{1}, slot, vars...);
+    vlDvsAddPart(text, text, ~QData{1}, slot, vars...);
 }
 
 /// Start a solve of the parts of objects, see VlDvsParts::begin

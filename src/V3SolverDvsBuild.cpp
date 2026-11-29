@@ -175,11 +175,12 @@
 //    handles ('s != null') is a STATE value, so a guard of a read through a
 //    null handle is one dv-solve sees.
 //
-// The constraint-information array holds the site's location, then the
-// location and source text of each hard constraint, in the order they are
-// added to the problem (the order of the image's ConstraintSpec list, those
-// in the body of a dv-solve foreach left out), which is how a future dv-solve
-// unsat-core API would report them.
+// The problem is emitted in dv-solve's text form (dvs_problem_write_text), a
+// string literal the runtime parses on the first solve of the site. Besides
+// the problem it holds the names of the variables and arrays, the site's
+// files, and the location and source text of each of the user's constraints,
+// which the runtime reports an unsatisfied problem with. The text is parsed
+// back here, and must give a problem that validates and prints the same text.
 //
 //*************************************************************************
 
@@ -188,7 +189,6 @@
 #ifdef HAVE_DV_SOLVE
 
 #include "V3Const.h"
-#include "V3ConstPool.h"
 #include "V3File.h"
 #include "V3SolverBackend.h"
 #include "V3SolverDvs.h"
@@ -201,8 +201,9 @@
 #include <dv_solve/dv_solve.h>  // DVS_HAS_*
 #include <dv_solve/dvs_writer.h>
 
-#if !defined(DVS_HAS_REF_WORDS) || !defined(DVS_HAS_DIST_RAND_READS)
-#error "dv-solve is too old: Verilator needs DVS_HAS_REF_WORDS and DVS_HAS_DIST_RAND_READS"
+#if !defined(DVS_HAS_REF_WORDS) || !defined(DVS_HAS_DIST_RAND_READS) \
+    || !defined(DVS_TEXT_VERSION) || !defined(DVS_HAS_HANDLE_VAR)
+#error "dv-solve is too old: Verilator needs the DVS_HAS_* above and DVS_TEXT_VERSION"
 #endif
 
 namespace {
@@ -220,7 +221,7 @@ static constexpr uint32_t DVS_MAX_STAGE = 255;
 #endif
 // Most slots of a part: their states are passed as a 64-bit mask
 static constexpr size_t DVS_MAX_SLOTS = 64;
-// Variable and array information: the width, and these flags (verilated_solver_dvs.h)
+// Variable and array information: the width, and these flags
 static constexpr uint32_t DVS_INFO_SIGNED = 1U << 31;
 static constexpr uint32_t DVS_INFO_IMPORT = 1U << 30;  // An import: no argument
 static constexpr uint32_t DVS_INFO_WIDTH = DVS_INFO_IMPORT - 1;
@@ -285,6 +286,7 @@ class DvsProblemBuilder final {
         uint32_t width;  // Its width
         bool isSigned;  // dv-solve reads it as signed
         bool isBool;  // dv-solve takes it as a condition as is
+        int8_t known = -1;  // A constant: whether it is non-zero (0 or 1); else -1
     };
     struct Arg final {  // A variable passed to the solver: one problem variable per element
         AstVar* varp;  // The variable
@@ -401,7 +403,18 @@ class DvsProblemBuilder final {
     const Value* m_itemp = nullptr;  // 'item' of the 'with' expression being built
     int64_t m_itemIndex = 0;  // 'item.index' of the 'with' expression being built
     int64_t m_itemLevel = -1;  // Level of 'item.index' in a reduction over a dynamic array
-    std::vector<std::string> m_constraintInfos;  // Site, then location and source per hard
+    // What the text form holds besides the problem (dvs_text_meta_t)
+    std::vector<std::string> m_files;  // The site's files, its own first
+    std::map<std::string, uint32_t> m_fileIds;  // Index of each of m_files
+    struct ConsMeta final {  // Location and source of a constraint
+        dvs_expr_t spec;  // The constraint, as the builder returned it
+        uint32_t file;  // Index in m_files
+        uint32_t line;
+        std::string source;  // Trimmed source text, or empty
+    };
+    std::vector<ConsMeta> m_consMetas;  // Of the user's hard and soft constraints
+    std::vector<std::string> m_varNames;  // Name of each problem variable, by id; or empty
+    std::vector<std::string> m_arrayNames;  // Name of each problem array, by id; or empty
     size_t m_nSofts = 0;  // Soft constraints added
     struct DisableSoft final {  // A 'disable soft'
         const AstNodeExpr* targetp;  // The variable whose soft constraints it disables
@@ -421,6 +434,8 @@ class DvsProblemBuilder final {
     // A value wider than 64 bits is one problem variable (or array element), not its words
     const bool m_wide;
     std::vector<uint32_t> m_distSels;  // Variables selecting an item of a 'dist', solved first
+    dvs_expr_t m_true{};  // The condition known to hold (boolValue), if m_trueSet
+    bool m_trueSet = false;
 
     // METHODS
     void unsupported(AstNode* nodep, const std::string& what) {
@@ -428,8 +443,90 @@ class DvsProblemBuilder final {
         m_failed = true;
         nodep->v3error("Unsupported: " << what << dvsUnsupportedWith());
     }
-    static std::string location(FileLine* flp) {
-        return VIdProtect::protect(flp->filename()) + ":" + std::to_string(flp->lineno());
+    // Index of the file of flp in the site's file table
+    uint32_t fileId(FileLine* flp) {
+        const std::string filename = VIdProtect::protect(flp->filename());
+        const auto pair = m_fileIds.emplace(filename, m_files.size());
+        if (pair.second) m_files.push_back(filename);
+        return pair.first->second;
+    }
+    // Record the location and source of spec, a constraint of the user's, for the text form
+    void addConsMeta(dvs_expr_t spec, FileLine* flp) {
+        std::string source;
+        if (!v3Global.opt.protectIds()) {
+            source = flp->prettySource();
+            source.erase(0, source.find_first_not_of(" \t"));
+        }
+        m_consMetas.push_back({spec, fileId(flp), static_cast<uint32_t>(flp->lineno()), source});
+    }
+
+    // Names of problem variables and arrays, for the text form only
+    // The name of varp: a temporary's without its prefix
+    static std::string varName(const AstVar* varp) {
+        std::string name = varp->name();
+        for (const std::string prefix : {"__Vdvs_part_", "__Vdvs_"}) {
+            if (VString::startsWith(name, prefix)) {
+                name.erase(0, prefix.size());
+                break;
+            }
+        }
+        return AstNode::prettyName(name);
+    }
+    // The name of the value arg passes: its variable, and the members and elements it selects
+    static std::string argName(const Arg& arg) {
+        return arg.varp ? varName(arg.varp) + argSuffix(arg) : "";
+    }
+    static std::string argSuffix(const Arg& arg) {
+        std::string name;
+        for (const Arg::Step& step : arg.path) {
+            name += step.memberp ? "." + step.memberp->prettyName()
+                                 : "[" + std::to_string(step.index) + "]";
+        }
+        if (arg.memberp) name += "." + arg.memberp->prettyName();
+        if (arg.elem >= 0) name += "[" + std::to_string(arg.elem) + "]";
+        return name;
+    }
+    // The name of nodep, a variable, or a member or constant-index element of one; or empty
+    static std::string exprName(const AstNodeExpr* nodep) {
+        if (const AstNodeVarRef* const refp = VN_CAST(nodep, NodeVarRef)) {
+            return varName(refp->varp());
+        }
+        if (const AstMemberRef* const selp = VN_CAST(nodep, MemberRef)) {
+            const std::string from = exprName(selp->fromp());
+            return from.empty() ? "" : from + "." + selp->varp()->prettyName();
+        }
+        if (const AstStructSel* const selp = VN_CAST(nodep, StructSel)) {
+            const std::string from = exprName(selp->fromp());
+            return from.empty() ? "" : from + "." + AstNode::prettyName(selp->name());
+        }
+        if (const AstArraySel* const selp = VN_CAST(nodep, ArraySel)) {
+            const AstConst* const indexp = VN_CAST(selp->bitp(), Const);
+            const std::string from = exprName(selp->fromp());
+            if (from.empty() || !indexp) return "";
+            return from + "[" + std::to_string(indexp->toSInt()) + "]";
+        }
+        return "";
+    }
+    // Name the problem variables from firstId on, those of one value: one, or one per word
+    void nameVars(uint32_t firstId, const std::string& name) {
+        if (name.empty() || v3Global.opt.protectIds()) return;
+        m_varNames.resize(m_varInfos.size());
+        if (m_varInfos.size() - firstId == 1) {
+            m_varNames[firstId] = name;
+            return;
+        }
+        uint32_t lsb = 0;
+        for (uint32_t id = firstId; id < m_varInfos.size(); ++id) {
+            const uint32_t width = m_varInfos[id] & DVS_INFO_WIDTH;
+            m_varNames[id]
+                = name + "[" + std::to_string(lsb + width - 1) + ":" + std::to_string(lsb) + "]";
+            lsb += width;
+        }
+    }
+    void nameArray(uint32_t id, const std::string& name) {
+        if (name.empty() || v3Global.opt.protectIds()) return;
+        m_arrayNames.resize(m_arrayInfos.size());
+        m_arrayNames[id] = name;
     }
 
     // Problem variables
@@ -549,8 +646,11 @@ class DvsProblemBuilder final {
             count *= adtypep->elementsConst();
             elemDTypep = adtypep->subDTypep()->skipRefToEnump();
         }
+        const std::string name = argName(arg);
         for (uint32_t i = 0; i < count; ++i) {
-            const Value var = varValue(newElemVars(elemDTypep, state));
+            const uint32_t firstId = newElemVars(elemDTypep, state);
+            nameVars(firstId, count == 1 ? name : name + "[" + std::to_string(i) + "]");
+            const Value var = varValue(firstId);
             // Its values are constrained once all items are added, outside any foreach
             const AstEnumDType* const enump = VN_CAST(elemDTypep, EnumDType);
             if (enums && enump) m_enumVars.push_back({var, enump, arg.varp->fileline(), -1});
@@ -683,10 +783,8 @@ class DvsProblemBuilder final {
         addVars(heldArg, varp->dtypep(), true, true, false);
         for (uint32_t i = 0; i < varCount(varp->dtypep(), true); ++i) {
             const Value same = binary(DVS_BIN_EQ, varValue(id + i), varValue(heldId + i), true);
-            // No location: UNSATCONSTR lists the user's constraints only
+            // No location (addConsMeta): UNSATCONSTR lists the user's constraints only
             dvs_builder_add_constraint(m_builderp, binary(DVS_BIN_OR, on, same, true).expr);
-            m_constraintInfos.emplace_back();
-            m_constraintInfos.emplace_back();
         }
     }
     // While 'on' is off, the problem arrays of varp, a random dynamic array, queue or
@@ -701,8 +799,6 @@ class DvsProblemBuilder final {
             const Value same = binary(DVS_BIN_EQ, elemValue(id + i, loopIndex(0)),
                                       elemValue(heldId + i, loopIndex(0)), true);
             dvs_builder_add_constraint(m_builderp, binary(DVS_BIN_OR, on, same, true).expr);
-            m_constraintInfos.emplace_back();
-            m_constraintInfos.emplace_back();
             dvs_builder_foreach_end(m_builderp);
         }
         // An array export's size may be random in an importer's part
@@ -711,8 +807,6 @@ class DvsProblemBuilder final {
         const Value heldSize{dvs_builder_expr_array_size(m_builderp, heldId), 32, true, false};
         const Value same = binary(DVS_BIN_EQ, size, heldSize, true);
         dvs_builder_add_constraint(m_builderp, binary(DVS_BIN_OR, on, same, true).expr);
-        m_constraintInfos.emplace_back();
-        m_constraintInfos.emplace_back();
     }
     // While 'on' is off, the leaves of varp, a random nested array, keep those of a STATE copy
     // of them, refp's value before the call (and if its outer size is solved, its outer size)
@@ -735,8 +829,6 @@ class DvsProblemBuilder final {
             const Value same = binary(DVS_BIN_EQ, elemValue(group.leafIds[i], loopIndex(0)),
                                       elemValue(held.leafIds[i], loopIndex(0)), true);
             dvs_builder_add_constraint(m_builderp, binary(DVS_BIN_OR, on, same, true).expr);
-            m_constraintInfos.emplace_back();
-            m_constraintInfos.emplace_back();
             dvs_builder_foreach_end(m_builderp);
         }
         if (group.outerId < 0 || !m_sizedArrays.count(group.outerId)) return;
@@ -745,8 +837,6 @@ class DvsProblemBuilder final {
                              false};
         const Value same = binary(DVS_BIN_EQ, size, heldSize, true);
         dvs_builder_add_constraint(m_builderp, binary(DVS_BIN_OR, on, same, true).expr);
-        m_constraintInfos.emplace_back();
-        m_constraintInfos.emplace_back();
     }
     // 'var' holds one of the values of enump
     Value enumMember(const Value& var, const AstEnumDType* enump) {
@@ -765,13 +855,14 @@ class DvsProblemBuilder final {
         if (dvsAssocLeaves(arrayp->dtypep())) return dvsAssocLeafDTypep(arrayp->dtypep());
         return arrayp->dtypep()->skipRefp()->subDTypep()->skipRefToEnump();
     }
-    // A new problem array of elements of elemDTypep
-    uint32_t newArray(const AstNodeDType* elemDTypep, bool rand) {
+    // A new problem array of elements of elemDTypep, named name in the text form
+    uint32_t newArray(const AstNodeDType* elemDTypep, bool rand, const std::string& name) {
         const uint32_t id = m_arrayInfos.size();
         m_arrayInfos.push_back(elemDTypep->width()
                                | (elemDTypep->isSigned() ? DVS_INFO_SIGNED : 0));
         dvs_builder_add_array(m_builderp, id, elemDTypep->width(), elemDTypep->isSigned(),
                               rand && !m_site.checkOnly ? DVS_VAR_RAND : DVS_VAR_STATE);
+        nameArray(id, name);
         return id;
     }
     // After the elements of an associative array of dtypep, first problem array firstId, a
@@ -783,7 +874,7 @@ class DvsProblemBuilder final {
         m_keyIds[firstId]
             = newArray(dvsAssocOrdinalKeys(dtypep) ? m_funcp->findUInt32DType()
                                                    : adtypep->keyDTypep()->skipRefToEnump(),
-                       false);
+                       false, argName(arg) + "$keys");
         if (!dvsAssocLeaves(dtypep)) return;
         Arg keysArg{arg.varp, arg.local};
         keysArg.path = arg.path;
@@ -815,9 +906,9 @@ class DvsProblemBuilder final {
         arg.leaves = leaves;
         for (const Field& field : fields) {
             const AstNodeDType* const dtypep = field.memberp ? fieldDTypep(field) : elemDTypep;
-            const uint32_t id = newArray(dtypep, true);
             arg.memberp = field.memberp;
             arg.elem = field.elem;
+            const uint32_t id = newArray(dtypep, true, argName(arg));
             m_args.push_back(arg);
             if (const AstEnumDType* const enump = VN_CAST(dtypep, EnumDType)) {
                 m_enumVars.push_back({elemValue(id, loopIndex(0)), enump, varp->fileline(), id});
@@ -871,6 +962,7 @@ class DvsProblemBuilder final {
         if (m_site.inlinePart) m_mirrors.push_back(varp);
         dvs_builder_add_slot_array(
             m_builderp, id, m_site.inlinePart ? m_mirrors.size() : slotIndex(m_site.classp, varp));
+        nameArray(id, varName(varp));
         m_arrayIds.emplace(ArrayKey{varp, {}}, id);
         return id;
     }
@@ -1046,10 +1138,13 @@ class DvsProblemBuilder final {
         arg.leaves = dvsAssocLeaves(arrayp->dtypep());
         std::vector<Field> fields = arrayFields(arrayp);
         if (fields.empty()) fields.push_back({nullptr, -1});
+        std::string name = exprName(arrayp);
+        if (name.empty()) name = argName(arg);
         for (const Field& field : fields) {
-            newArray(field.memberp ? fieldDTypep(field) : elemDTypep(arrayp), false);
             arg.memberp = field.memberp;
             arg.elem = field.elem;
+            newArray(field.memberp ? fieldDTypep(field) : elemDTypep(arrayp), false,
+                     name + argSuffix({nullptr, false, field.memberp, {}, field.elem}));
             m_args.push_back(arg);
         }
         arg.memberp = nullptr;
@@ -1204,16 +1299,17 @@ class DvsProblemBuilder final {
             leavesRand = false;
         }
         if (group.members.empty()) group.members.push_back(nullptr);
-        group.rowsId = newArray(m_funcp->findUInt32DType(), false);
+        const std::string name = argName(arg);
+        group.rowsId = newArray(m_funcp->findUInt32DType(), false, name + "$rows");
         arg.nest = Arg::Nest::ROWS;
         m_args.push_back(arg);
         for (const AstMemberDType* const memberp : group.members) {
             const AstNodeDType* const dtypep
                 = memberp ? memberp->subDTypep()->skipRefToEnump() : leafDTypep;
-            const uint32_t id = newArray(dtypep, leavesRand);
-            group.leafIds.push_back(id);
             arg.nest = Arg::Nest::LEAVES;
             arg.memberp = memberp;
+            const uint32_t id = newArray(dtypep, leavesRand, argName(arg));
+            group.leafIds.push_back(id);
             m_args.push_back(arg);
             const AstEnumDType* const enump = VN_CAST(dtypep, EnumDType);
             if (leavesRand && enump) {
@@ -1223,7 +1319,8 @@ class DvsProblemBuilder final {
         }
         arg.memberp = nullptr;
         for (uint32_t dim = 0; dim < dvsNestedDims(arrayp->dtypep(), vias); ++dim) {
-            group.indexIds.push_back(newArray(m_funcp->findIntDType(), false));
+            group.indexIds.push_back(
+                newArray(m_funcp->findIntDType(), false, name + "$index" + std::to_string(dim)));
             arg.nest = Arg::Nest::INDEX;
             arg.dim = dim;
             m_args.push_back(arg);
@@ -1264,7 +1361,7 @@ class DvsProblemBuilder final {
     // constrained, made on first use
     uint32_t nestedOuterId(Nested& group) {
         if (group.outerId < 0) {
-            group.outerId = newArray(m_funcp->findBitDType(), true);
+            group.outerId = newArray(m_funcp->findBitDType(), true, argName(group.arg) + "$size");
             Arg arg = group.arg;
             arg.nest = Arg::Nest::OUTER;
             m_args.push_back(arg);
@@ -1511,8 +1608,11 @@ class DvsProblemBuilder final {
         }
         // The values of an enum are constrained in the part exporting it
         const uint32_t firstId = m_varInfos.size();
-        while (m_varInfos.size() - firstId < elementCount(varp->dtypep())) {
-            newElemVars(elemDTypep, false);
+        const std::string name = exprName(nodep);
+        for (uint32_t i = 0; m_varInfos.size() - firstId < elementCount(varp->dtypep()); ++i) {
+            const uint32_t elemId = newElemVars(elemDTypep, false);
+            const bool one = elementCount(varp->dtypep()) == m_varInfos.size() - firstId;
+            nameVars(elemId, one && !i ? name : name + "[" + std::to_string(i) + "]");
         }
         for (uint32_t id = firstId; id < m_varInfos.size(); ++id) {
             m_varInfos[id] |= DVS_INFO_IMPORT;
@@ -1545,7 +1645,7 @@ class DvsProblemBuilder final {
         const auto it = m_importArrayIds.find(std::make_pair(path, varp));
         if (inRange && it != m_importArrayIds.end()) return it->second;
         // A placeholder if not supported: the problem is not built
-        const uint32_t id = newArray(elemDTypep(arrayp), true);
+        const uint32_t id = newArray(elemDTypep(arrayp), true, exprName(arrayp));
         m_arrayInfos[id] |= DVS_INFO_IMPORT;
         if (!inRange) {
             unsupported(arrayp, "dynamic array or queue of an object in an array of class"
@@ -1779,8 +1879,10 @@ class DvsProblemBuilder final {
             const auto it = m_varIds.find(refp->varp());
             if (it != m_varIds.end()) return elemVarsValue(it->second, dtypep);
         }
-        newTempp(exprp, "state" + std::to_string(m_varInfos.size()), dtypep);
+        const Arg arg = newTempp(exprp, "state" + std::to_string(m_varInfos.size()), dtypep);
         const uint32_t id = newElemVars(dtypep, true);
+        const std::string name = exprName(exprp);
+        nameVars(id, name.empty() ? argName(arg) : name);
         if (refp) m_varIds.emplace(refp->varp(), id);
         return elemVarsValue(id, dtypep);
     }
@@ -1788,13 +1890,18 @@ class DvsProblemBuilder final {
     // before the call, in storage order: the value of each element
     std::vector<Value> stateValues(AstNodeExpr* arrayp) {
         AstNodeExpr* const boundp = newBoundp(arrayp);
-        newTempp(boundp, "state" + std::to_string(m_varInfos.size()), arrayp->dtypep());
+        const Arg arg
+            = newTempp(boundp, "state" + std::to_string(m_varInfos.size()), arrayp->dtypep());
         VL_DO_DANGLING(boundp->deleteTree(), boundp);
         const AstNodeDType* const elemp = innerElemDTypep(arrayp->dtypep());
         std::vector<Value> result;
         const uint32_t words = elemp->width() > VL_QUADSIZE && !m_wide ? elemp->widthWords() : 1;
+        std::string name = exprName(arrayp);
+        if (name.empty()) name = argName(arg);
         for (uint32_t i = 0; i < elementCount(arrayp->dtypep()) / words; ++i) {
-            result.push_back(elemVarsValue(newElemVars(elemp, true), elemp));
+            const uint32_t id = newElemVars(elemp, true);
+            nameVars(id, name + "[" + std::to_string(i) + "]");
+            result.push_back(elemVarsValue(id, elemp));
         }
         return result;
     }
@@ -1865,9 +1972,11 @@ class DvsProblemBuilder final {
             limbs[word / 2] |= static_cast<uint64_t>(num.edataWord(word))
                                << (VL_EDATASIZE * (word % 2));
         }
+        const bool nonZero
+            = std::any_of(limbs.begin(), limbs.end(), [](uint64_t limb) { return limb != 0; });
         return {
             dvs_builder_expr_const_wide(m_builderp, limbs.size(), limbs.data(), width, isSigned),
-            width, isSigned, false};
+            width, isSigned, false, nonZero};
     }
     // A constant of value, zero-extended to width
     Value constant(uint64_t value, uint32_t width, bool isSigned) {
@@ -1876,11 +1985,12 @@ class DvsProblemBuilder final {
             limbs[0] = value;
             return {dvs_builder_expr_const_wide(m_builderp, limbs.size(), limbs.data(), width,
                                                 isSigned),
-                    width, isSigned, false};
+                    width, isSigned, false, value != 0};
         }
+        const bool nonZero = (value & VL_MASK_Q(width)) != 0;
         return {
             dvs_builder_expr_const_sized(m_builderp, static_cast<int64_t>(value), isSigned, width),
-            width, isSigned, false};
+            width, isSigned, false, nonZero};
     }
     // All ones (-1 if isSigned) of width
     Value allOnes(AstNode* nodep, uint32_t width, bool isSigned) {
@@ -1888,10 +1998,27 @@ class DvsProblemBuilder final {
         num.setAllBits1();
         return constant(num, width, isSigned);
     }
-    Value falseValue() {
-        return {dvs_builder_expr_const_sized(m_builderp, 0, 0, 1), 1, false, true};
+    Value falseValue() { return boolValue(false); }
+    // A condition known to hold, or not. That known to hold is one node: addHard() leaves out
+    // a constraint of it.
+    Value boolValue(bool value) {
+        if (value && m_trueSet) return {m_true, 1, false, true, 1};
+        const dvs_expr_t expr = dvs_builder_expr_const_sized(m_builderp, value, 0, 1);
+        if (value) {
+            m_true = expr;
+            m_trueSet = true;
+        }
+        return {expr, 1, false, true, value};
     }
     Value binary(dvs_binop_t op, const Value& lhs, const Value& rhs, bool isBool) {
+        // A condition with a known operand, as unrolling a foreach leaves 'i > 0 -> ...'
+        if (isBool && (op == DVS_BIN_AND || op == DVS_BIN_OR)
+            && (lhs.known >= 0 || rhs.known >= 0)) {
+            // The value of 'a || b' if a is true, of 'a && b' if a is false
+            const bool decides = op == DVS_BIN_OR;
+            if (lhs.known == decides || rhs.known == decides) return boolValue(decides);
+            return asBool(lhs.known >= 0 ? rhs : lhs);
+        }
         return {dvs_builder_expr_binary(m_builderp, op, lhs.expr, rhs.expr),
                 isBool ? 1 : lhs.width, !isBool && lhs.isSigned, isBool};
     }
@@ -1906,10 +2033,12 @@ class DvsProblemBuilder final {
                 value.width, true, false};
     }
     Value asBool(const Value& value) {
+        if (value.known >= 0) return boolValue(value.known);
         if (value.isBool) return value;
         return binary(DVS_BIN_NEQ, value, constant(0, value.width, value.isSigned), true);
     }
     Value logNot(const Value& value) {
+        if (value.known >= 0) return boolValue(!value.known);
         return {dvs_builder_expr_unary(m_builderp, DVS_UN_NOT, asBool(value).expr), 1, false,
                 true};
     }
@@ -1956,10 +2085,12 @@ class DvsProblemBuilder final {
     Value newAuxVar(AstNodeExpr* nodep, uint32_t width, bool isSigned) {
         AstConst* const zerop = new AstConst{nodep->fileline(), AstConst::WidthedValue{},
                                              static_cast<int>(width), 0};
-        newTempp(zerop, "aux" + std::to_string(m_varInfos.size()),
-                 nodep->findBitDType(width, width, VSigning::fromBool(isSigned)));
+        const Arg arg = newTempp(zerop, "aux" + std::to_string(m_varInfos.size()),
+                                 nodep->findBitDType(width, width, VSigning::fromBool(isSigned)));
         VL_DO_DANGLING(zerop->deleteTree(), zerop);
-        return varValue(newVar(width, isSigned, false));
+        const uint32_t id = newVar(width, isSigned, false);
+        nameVars(id, argName(arg));
+        return varValue(id);
     }
     // $countones(argp) or $clog2(argp) of nodep, as a new variable of the width and
     // signedness: dv-solve defines a variable by one of a variable (EXPR_COUNTONES,
@@ -2090,6 +2221,7 @@ class DvsProblemBuilder final {
             for (uint32_t j = 0; j < stride; ++j) {
                 result[j].expr = dvs_builder_expr_ite(m_builderp, cond.expr,
                                                       from[i * stride + j].expr, result[j].expr);
+                result[j].known = -1;
             }
         }
         return result;
@@ -2554,17 +2686,10 @@ class DvsProblemBuilder final {
     }
 
     // Constraints
-    // Every hard constraint is added here, so m_constraintInfos[1 + 2 * i] and [2 + 2 * i]
-    // describe constraint i of the problem, in add order
+    // A hard constraint of the user's, at flp
     void addHard(dvs_expr_t root, FileLine* flp) {
-        dvs_builder_add_constraint(m_builderp, root);
-        m_constraintInfos.push_back(location(flp));
-        std::string source;
-        if (!v3Global.opt.protectIds()) {
-            source = flp->prettySource();
-            source.erase(0, source.find_first_not_of(" \t"));
-        }
-        m_constraintInfos.push_back(source);
+        if (m_trueSet && root == m_true) return;  // Holds: its guard is known false
+        addConsMeta(dvs_builder_add_constraint(m_builderp, root), flp);
     }
     // 'guards -> value', a constraint
     dvs_expr_t guarded(const std::vector<Value>& guards, const Value& value) {
@@ -2982,8 +3107,9 @@ class DvsProblemBuilder final {
                     // Added now, as it may be in the body of a dv-solve foreach
                     Value value = expr(cexprp->exprp());
                     if (!undisabled(cexprp->exprp(), value)) continue;
-                    dvs_builder_add_soft_constraint(m_builderp, guarded(guards, value),
-                                                    DVS_FIRST_SOFT - m_nSofts++);
+                    addConsMeta(dvs_builder_add_soft_constraint(m_builderp, guarded(guards, value),
+                                                                DVS_FIRST_SOFT - m_nSofts++),
+                                cexprp->fileline());
                 } else {
                     addHard(guarded(guards, expr(cexprp->exprp())), cexprp->fileline());
                 }
@@ -3350,35 +3476,6 @@ class DvsProblemBuilder final {
         unsupported(nodep, "circular 'solve before' ordering");
     }
 #endif
-    // Reference to a constant-pool array of the values
-    static AstVarRef* newPoolArrayp(FileLine* fl, AstNodeDType* elemDTypep,
-                                    const std::vector<AstConst*>& values) {
-        AstUnpackArrayDType* const dtypep = new AstUnpackArrayDType{
-            fl, elemDTypep, new AstRange{fl, static_cast<int>(values.size()) - 1, 0}};
-        v3Global.rootp()->typeTablep()->addTypesp(dtypep);
-        AstConsArray* const consp = new AstConsArray{fl, dtypep};
-        for (size_t i = 0; i < values.size(); ++i) consp->valuep(i, values[i]);
-        AstVarRef* const refp = V3ConstPool::find(consp);
-        VL_DO_DANGLING(consp->deleteTree(), consp);  // V3ConstPool::find clones it
-        return refp;
-    }
-    template <typename T_Value>
-    static AstVarRef* newPoolArrayp(FileLine* fl, int width, const std::vector<T_Value>& values) {
-        std::vector<AstConst*> constps;
-        for (const T_Value value : values) {
-            constps.push_back(
-                new AstConst{fl, AstConst::WidthedValue{}, width, static_cast<uint32_t>(value)});
-        }
-        return newPoolArrayp(fl, v3Global.rootp()->findBitDType(width, width, VSigning::UNSIGNED),
-                             constps);
-    }
-    static AstVarRef* newPoolArrayp(FileLine* fl, const std::vector<std::string>& values) {
-        std::vector<AstConst*> constps;
-        for (const std::string& value : values) {
-            constps.push_back(new AstConst{fl, AstConst::String{}, value});
-        }
-        return newPoolArrayp(fl, v3Global.rootp()->findStringDType(), constps);
-    }
 
 public:
     // CONSTRUCTORS
@@ -3390,7 +3487,7 @@ public:
         , m_wide{dvsWideSite(site) && readsWide(site)} {
         UASSERT(m_builderp, "dv-solve builder out of memory");
         dvs_builder_set_explicit(m_builderp);
-        m_constraintInfos.push_back(location(site.flp));
+        fileId(site.flp);  // The site's file is file 0
         // The members of unpacked structs of random variables read, which have problem
         // variables (structMembers())
         for (const DvsSite::Block& block : site.blocks) {
@@ -3417,9 +3514,9 @@ public:
     }
 
     // METHODS
-    // The image of the problem of the site; empty if there is nothing to solve, or (m_failed)
-    // if it is not supported
-    std::vector<uint8_t> newImage() {
+    // The text form of the problem of the site; empty if there is nothing to solve, or
+    // (m_failed) if it is not supported
+    std::string newText() {
         AstClass* const classp = m_site.classp;
         // Where to report the site as a whole: its class, or the first inline constraint of
         // a std::randomize() with {...}
@@ -3589,12 +3686,114 @@ public:
         dvs_problem_t* const problemp = dvs_builder_finalize(m_builderp, &size);
         UASSERT_OBJ(problemp, sitep, "dv-solve builder out of memory");
         char why[256];
-        const bool valid = !dvs_problem_validate(problemp, why, sizeof(why));
-        const uint8_t* const bytesp = reinterpret_cast<const uint8_t*>(problemp);
-        const std::vector<uint8_t> image{bytesp, bytesp + size};
+        if (dvs_problem_validate(problemp, why, sizeof(why))) {
+            dvs_builder_free_problem(m_builderp, problemp, size);
+            unsupported(sitep, "constraints dv-solve cannot solve ("s + why + ")");
+            return {};
+        }
+        const std::string text = printText(sitep, problemp, size);
         dvs_builder_free_problem(m_builderp, problemp, size);
-        if (!valid) unsupported(sitep, "constraints dv-solve cannot solve ("s + why + ")");
-        return image;
+        return text;
+    }
+    // The text of problemp, of size bytes, with the names, files and locations of the site
+    std::string printText(AstNode* sitep, const dvs_problem_t* problemp, size_t size) {
+        std::vector<const char*> varNames;
+        for (const std::string& name : m_varNames) varNames.push_back(name.c_str());
+        std::vector<const char*> arrayNames;
+        for (const std::string& name : m_arrayNames) arrayNames.push_back(name.c_str());
+        std::vector<const char*> files;
+        for (const std::string& file : m_files) files.push_back(file.c_str());
+        std::vector<dvs_text_cons_t> cons;
+        for (const ConsMeta& meta : m_consMetas) {
+            dvs_text_cons_t con{};
+            con.spec = meta.spec;
+            con.file = meta.file;
+            con.line = meta.line;
+            con.source = meta.source.empty() ? nullptr : meta.source.c_str();
+            cons.push_back(con);
+        }
+        dvs_text_meta_t meta{};
+        meta.var_names = varNames.data();
+        meta.n_var_names = varNames.size();
+        meta.array_names = arrayNames.data();
+        meta.n_array_names = arrayNames.size();
+        meta.files = files.data();
+        meta.n_files = files.size();
+        meta.line = m_site.flp->lineno();
+        meta.cons = cons.data();
+        meta.n_cons = cons.size();
+        const std::string text = writeText(sitep, problemp, size, &meta);
+        // The runtime builds the problem from the text: check that it builds one that passes
+        // as this one did, and that says the same
+        dvs_builder_t* const builderp = dvs_builder_create(0, nullptr);
+        UASSERT_OBJ(builderp, sitep, "dv-solve builder out of memory");
+        size_t parsedSize = 0;
+        dvs_text_meta_t* parsedMetap = nullptr;
+        char why[256];
+        dvs_problem_t* const parsedp = dvs_problem_parse_text(
+            builderp, text.data(), text.size(), &parsedSize, &parsedMetap, why, sizeof(why));
+        if (!parsedp) sitep->v3fatalSrc("dv-solve cannot parse its text form: " << why);
+        if (dvs_problem_validate(parsedp, why, sizeof(why))) {
+            sitep->v3fatalSrc("dv-solve problem parsed from its text form fails: " << why);
+        }
+        const std::string reprinted = writeText(sitep, parsedp, parsedSize, parsedMetap);
+        if (reprinted != text) {
+            sitep->v3fatalSrc("dv-solve text form does not round trip:\n"
+                              << text << "\nreprinted:\n"
+                              << reprinted);
+        }
+        dvs_text_meta_free(parsedMetap);
+        dvs_builder_free_problem(builderp, parsedp, parsedSize);
+        dvs_builder_destroy(builderp);
+        return text;
+    }
+    static std::string writeText(AstNode* sitep, const dvs_problem_t* problemp, size_t size,
+                                 const dvs_text_meta_t* metap) {
+        size_t len = 0;
+        char why[256];
+        if (dvs_problem_write_text(problemp, size, metap, nullptr, 0, &len, why, sizeof(why))) {
+            sitep->v3fatalSrc("dv-solve cannot print the problem: " << why);
+        }
+        std::string text(len + 1, '\0');
+        if (dvs_problem_write_text(problemp, size, metap, &text[0], text.size(), &len, why,
+                                   sizeof(why))) {
+            sitep->v3fatalSrc("dv-solve cannot print the problem: " << why);
+        }
+        text.resize(len);
+        return text;
+    }
+    // The C++ string literal of text: one per line of it, adjacent
+    static AstCExpr* newTextp(FileLine* flp, const std::string& text) {
+        std::string lit;
+        size_t begin = 0;
+        while (begin < text.size()) {
+            size_t end = text.find('\n', begin);
+            end = end == std::string::npos ? text.size() : end + 1;
+            lit += "\n\"";
+            char prev = '\0';
+            for (size_t i = begin; i < end; ++i) {
+                const unsigned char c = text[i];
+                if (c == '\n') {
+                    lit += "\\n";
+                } else if (c == '"' || c == '\\' || (c == '?' && prev == '?')) {
+                    // ?? escaped: no trigraphs
+                    lit += '\\';
+                    lit += c;
+                } else if (c < 0x20 || c >= 0x7f) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\%03o", c);
+                    lit += buf;
+                } else {
+                    lit += c;
+                }
+                prev = c;
+            }
+            lit += '"';
+            begin = end;
+        }
+        AstCExpr* const exprp = new AstCExpr{flp, lit + "\n"};
+        exprp->dtypeSetUInt64();  // A pointer; its type is not emitted
+        return exprp;
     }
     // The randc cycles of the object (VlDvsRandc), a member of the base-most class of the
     // site's, made on first use
@@ -3616,9 +3815,9 @@ public:
     }
     // The solver call of the site, or nullptr if it is not supported
     AstNodeExpr* newSolveCallp() {
-        const std::vector<uint8_t> image = newImage();
+        const std::string text = newText();
         if (m_failed) return nullptr;
-        if (image.empty()) return new AstConst{m_site.flp, AstConst::WidthedValue{}, 32, 1};
+        if (text.empty()) return new AstConst{m_site.flp, AstConst::WidthedValue{}, 32, 1};
         FileLine* const flp = m_site.flp;
         AstCFuncHard* callp;
         if (m_site.stdrandp) {
@@ -3635,10 +3834,7 @@ public:
             callp = new AstCFuncHard{flp, VCFunction::DVS_SOLVE};
             m_site.classp->baseMostClassp()->needRNG(true);
         }
-        callp->addPinsp(newPoolArrayp(flp, 8, image));
-        // Each variable's width and signedness
-        callp->addPinsp(newPoolArrayp(flp, 32, m_varInfos));
-        callp->addPinsp(newPoolArrayp(flp, m_constraintInfos));
+        callp->addPinsp(newTextp(flp, text));
         for (const Arg& arg : m_args) callp->addPinsp(newArgp(flp, arg));
         callp->dtypeSetBit();
         return callp;
@@ -3661,15 +3857,13 @@ public:
     }
     // The call registering the part of the site's class, or nullptr if it is not supported
     AstNodeExpr* newPartCallp() {
-        const std::vector<uint8_t> image = newImage();
+        const std::string text = newText();
         if (m_failed) return nullptr;
         AstClass* const classp = m_site.classp;
         FileLine* const flp = m_site.flp;
         AstCFuncHard* const callp = new AstCFuncHard{
             flp, m_site.inlinePart ? VCFunction::DVS_SITE_PART : VCFunction::DVS_PART,
-            newPoolArrayp(flp, 8, image)};
-        callp->addPinsp(newPoolArrayp(flp, 32, m_varInfos));
-        callp->addPinsp(newPoolArrayp(flp, m_constraintInfos));
+            newTextp(flp, text)};
         AstClassRefDType* const refDTypep = new AstClassRefDType{flp, classp, nullptr};
         v3Global.rootp()->typeTablep()->addTypesp(refDTypep);
         // This object: that of the part, or for a site part the object randomized

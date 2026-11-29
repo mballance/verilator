@@ -20,13 +20,12 @@
 // --with-dv-solve.
 //
 // Each randomize site becomes a dv-solve problem (V3SolverDvsBuild.cpp),
-// emitted as a constant-pool array of its bytes (the image). The site calls
-// VL_DVS_SOLVE (verilated_solver_dvs.h) with the image, a constant-pool array
-// describing each problem variable, one holding the location and source of
-// each constraint, and the variables themselves; the runtime opens the image
-// on its first solve. A site with a construct the builder does not support
-// is reported as unsupported (V3SolverDvsCheck.cpp), and replaced by a
-// failing solver result.
+// emitted as a string literal of its text form, which also holds the names of
+// its variables and the location and source of each constraint. The site
+// calls VL_DVS_SOLVE (verilated_solver_dvs.h) with the text and the variables
+// themselves; the runtime parses the text on its first solve. A site with a
+// construct the builder does not support is reported as unsupported
+// (V3SolverDvsCheck.cpp), and replaced by a failing solver result.
 //
 // Constraints across objects (IEEE 1800-2023 18.5.8) are solved from parts.
 // A class with rand class handles (slots), the class of a slot, and the

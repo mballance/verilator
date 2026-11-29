@@ -14,10 +14,11 @@
 /// \file
 /// \brief Verilated randomization with the dv-solve library (--solver-dvs)
 ///
-/// A problem image is opened as a dv-solve handle on its first solve. The
-/// handles are kept for the life of the process, keyed by the address of the
-/// image: each image is a constant of the generated model, so its address
-/// identifies its randomize site, without any per-site object in the model.
+/// A problem is passed in dv-solve's text form, parsed and opened as a
+/// dv-solve handle on its first solve. The problems and handles are kept for
+/// the life of the process, keyed by the address of the text: each text is a
+/// string literal of the generated model, so its address identifies its
+/// randomize site, without any per-site object in the model.
 ///
 /// A solve across objects collects the part of each object in a VlDvsParts
 /// context of the thread, and solves them with dvs_randomize_parts().
@@ -28,6 +29,7 @@
 
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -36,13 +38,15 @@
 #include <vector>
 
 #include <dv_solve/dv_solve.h>
+#include <dv_solve/dvs_writer.h>
 
 //======================================================================
 // Problem variables
 
 namespace {
 
-// Information of a problem variable: its width, an import (passed no argument), signed
+// Information of a problem variable (VlDvsProblem::m_infos): its width, an import (passed no
+// argument), signed (bit 31)
 constexpr IData VL_DVS_INFO_IMPORT = 1U << 30;
 constexpr IData VL_DVS_INFO_WIDTH = VL_DVS_INFO_IMPORT - 1;
 
@@ -88,12 +92,80 @@ bool vlDvsArrayImport(const dvs_handle_t* handlep, uint32_t a) {
 #endif
 }
 
+[[noreturn]] void vlDvsReverilate(const std::string& why = "") {
+    const std::string msg = "dv-solve cannot open the problem of a randomize site"
+                            + (why.empty() ? "" : " (" + why + ")")
+                            + "; re-verilate the model with the dv-solve it links";
+    VL_FATAL_MT("", 0, "", msg.c_str());
+    std::abort();  // VL_FATAL_MT does not return
+}
+
+// The problem of a randomize site, parsed from its text form
+struct VlDvsProblem final {
+    std::vector<uint64_t> m_image;  // The problem, aligned as dv-solve reads it
+    size_t m_size = 0;  // Its size in bytes
+    std::vector<IData> m_infos;  // Of each problem variable, set once its handle is open
+    std::string m_site;  // Location of the site
+    // Location and source text of each hard constraint of the user's, in order
+    std::vector<std::pair<std::string, std::string>> m_constraints;
+
+    explicit VlDvsProblem(const char* text) {
+        dvs_builder_t* const builderp = dvs_builder_create(0, nullptr);
+        if (VL_UNLIKELY(!builderp)) vlDvsReverilate("out of memory");
+        dvs_text_meta_t* metap = nullptr;
+        char why[256];
+        dvs_problem_t* const problemp = dvs_problem_parse_text(builderp, text, std::strlen(text),
+                                                               &m_size, &metap, why, sizeof(why));
+        if (VL_UNLIKELY(!problemp)) vlDvsReverilate(why);
+        m_image.resize((m_size + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+        std::memcpy(m_image.data(), problemp, m_size);
+        dvs_builder_free_problem(builderp, problemp, m_size);
+        dvs_builder_destroy(builderp);
+        const auto location = [metap](uint32_t file, uint32_t line) {
+            return std::string{file < metap->n_files ? metap->files[file] : ""} + ":"
+                   + std::to_string(line);
+        };
+        m_site = location(0, metap->line);
+        for (uint32_t i = 0; i < metap->n_cons; ++i) {
+            const dvs_text_cons_t& cons = metap->cons[i];
+            // Not the user's (a rand_mode() hold) if it has no location
+            if (cons.soft || !cons.line) continue;
+            m_constraints.emplace_back(location(cons.file, cons.line),
+                                       cons.source ? cons.source : "");
+        }
+        dvs_text_meta_free(metap);
+    }
+    const dvs_problem_t* problemp() const {
+        return reinterpret_cast<const dvs_problem_t*>(m_image.data());
+    }
+    // A new handle of the problem
+    dvs_handle_t* newHandlep() const {
+        dvs_handle_t* const handlep = dvs_handle_new(problemp(), m_size);
+        // dv-solve checks the problem, including its format version
+        if (VL_UNLIKELY(!handlep)) vlDvsReverilate();
+        return handlep;
+    }
+    // Set the information of each variable of the problem, from handlep, a handle of it
+    void setInfos(const dvs_handle_t* handlep) {
+        for (uint32_t i = 0; i < dvs_handle_n_vars(handlep); ++i) {
+            uint32_t width = 0;
+            uint8_t isSigned = 0;
+            uint8_t kind = 0;
+            if (VL_UNLIKELY(dvs_handle_var(handlep, i, &width, &isSigned, &kind))) {
+                vlDvsReverilate();
+            }
+            m_infos.push_back(width | (kind == DVS_VAR_IMPORT ? VL_DVS_INFO_IMPORT : 0)
+                              | (isSigned ? 1U << 31 : 0));
+        }
+    }
+};
+
 }  // namespace
 
 //======================================================================
 // VlDvsHandles
 
-// Handles of the problem images solved so far, and the solver log
+// The problems of the sites solved so far, their handles, and the solver log
 class VlDvsHandles final {
 public:
     // TYPES
@@ -105,11 +177,21 @@ public:
             : m_handlep{handlep} {}
         ~Handle() { dvs_handle_free(m_handlep); }
     };
+    // A site: its problem, and the handle of the model solving it
+    struct Site final {
+        VlDvsProblem m_problem;
+        Handle m_handle;
+        explicit Site(const char* text)
+            : m_problem{text}
+            , m_handle{m_problem.newHandlep()} {
+            m_problem.setInfos(m_handle.m_handlep);
+        }
+    };
 
 private:
     // MEMBERS
-    VerilatedMutex m_mutex;  // Protects m_handles
-    std::unordered_map<const CData*, std::unique_ptr<Handle>> m_handles VL_GUARDED_BY(m_mutex);
+    VerilatedMutex m_mutex;  // Protects m_sites
+    std::unordered_map<const char*, std::unique_ptr<Site>> m_sites VL_GUARDED_BY(m_mutex);
     // Serializes solves across objects, whose parts' handles are used together
     VerilatedMutex m_partsMutex;
     VerilatedMutex m_logMutex;  // Protects m_logfp; taken after a Handle::m_mutex
@@ -145,9 +227,8 @@ private:
 public:
     // Log one solve as SMT-LIB2, with the seed, result and values after it; a solve of
     // nParts parts as its seed and result only
-    void log(const CData* imagep, size_t size, const dvs_ref_t* refs, uint32_t nVars,
-             uint32_t nArrays, uint64_t seed, int result, size_t nParts = 0)
-        VL_MT_SAFE_EXCLUDES(m_logMutex) {
+    void log(const VlDvsProblem* problemp, const dvs_ref_t* refs, uint32_t nVars, uint32_t nArrays,
+             uint64_t seed, int result, size_t nParts = 0) VL_MT_SAFE_EXCLUDES(m_logMutex) {
         const std::string filename = Verilated::threadContextp()->solverLogFilename();
         if (VL_LIKELY(filename.empty())) return;
         const VerilatedLockGuard lock{m_logMutex};
@@ -168,15 +249,11 @@ public:
             std::fflush(m_logfp);
             return;
         }
-        // The image of the model need not be aligned as the problem is
-        std::vector<uint64_t> problem((size + sizeof(uint64_t) - 1) / sizeof(uint64_t));
-        std::memcpy(problem.data(), imagep, size);
         if (nArrays) {
             // SMT-LIB2 has no arrays of a size given per call
             std::fprintf(m_logfp, "; a problem with %u arrays\n", nArrays);
         } else {
-            dvs_problem_write_smt2(reinterpret_cast<const dvs_problem_t*>(problem.data()),
-                                   m_logfp);
+            dvs_problem_write_smt2(problemp->problemp(), m_logfp);
         }
         std::fprintf(m_logfp, "; seed %" PRIu64 ", result %d\n", static_cast<uint64_t>(seed),
                      result);
@@ -193,43 +270,38 @@ public:
         static VlDvsHandles s_handles;
         return s_handles;
     }
-    // The handle of image in handles, opened on first use
-    static Handle& handle(std::unordered_map<const CData*, std::unique_ptr<Handle>>& handles,
-                          const CData* imagep, size_t size) {
-        std::unique_ptr<Handle>& handlepr = handles[imagep];
-        if (VL_UNLIKELY(!handlepr)) {
-            dvs_handle_t* const handlep = dvs_handle_new(imagep, size);
-            // dv-solve checks the image, including its format version
-            if (VL_UNLIKELY(!handlep)) {
-                VL_FATAL_MT("", 0, "",
-                            "dv-solve cannot open the problem of a randomize site; re-verilate"
-                            " the model with the dv-solve it links");
-            }
-            handlepr.reset(new Handle{handlep});
-        }
-        return *handlepr;
-    }
-    // The handle of image, opened on first use
-    Handle& handle(const CData* imagep, size_t size) VL_MT_SAFE_EXCLUDES(m_mutex) {
+    // The site of text, its problem parsed and its handle opened on first use
+    Site& site(const char* text) VL_MT_SAFE_EXCLUDES(m_mutex) {
         const VerilatedLockGuard lock{m_mutex};
-        return handle(m_handles, imagep, size);
+        std::unique_ptr<Site>& sitepr = m_sites[text];
+        if (VL_UNLIKELY(!sitepr)) sitepr.reset(new Site{text});
+        return *sitepr;
     }
-    bool solve(VlRNG& rng, const CData* imagep, size_t size, const IData* infos,
-               const std::string* constraints, size_t nConstraints, void* const* varps,
+    // The refs of the problem variables of problem, whose arguments are varps, nVarps entries
+    // but the imports'
+    static std::vector<dvs_ref_t> refs(const VlDvsProblem& problem, void* const* varps,
+                                       size_t nVarps) {
+        std::vector<dvs_ref_t> refs(problem.m_infos.size());
+        size_t nPassed = 0;
+        for (size_t i = 0; i < refs.size(); ++i) {
+            const size_t nArgs = vlDvsSetRef(refs[i], problem.m_infos[i]);
+            if (problem.m_infos[i] & VL_DVS_INFO_IMPORT) continue;
+            if (VL_UNLIKELY(nPassed + nArgs > nVarps)) vlDvsReverilate();
+            refs[i].addr = varps[nPassed];
+            nPassed += nArgs;
+        }
+        if (VL_UNLIKELY(nPassed != nVarps)) vlDvsReverilate();
+        return refs;
+    }
+    bool solve(VlRNG& rng, const char* text, void* const* varps, size_t nVarps,
                const VlDvsArray* arrays, size_t nArrays, VlDvsRandc* randcp) {
-        Handle& handle = randcp ? randcHandle(*randcp, imagep, size) : this->handle(imagep, size);
+        Site& site = this->site(text);
+        const VlDvsProblem& problem = site.m_problem;
+        Handle& handle = randcp ? randcHandle(*randcp, text, problem) : site.m_handle;
         const VerilatedLockGuard lock{handle.m_mutex};
-        const uint32_t nVars = dvs_handle_n_vars(handle.m_handlep);
-        if (VL_UNLIKELY(dvs_handle_n_arrays(handle.m_handlep) != nArrays)) {
-            VL_FATAL_MT("", 0, "",
-                        "dv-solve cannot open the problem of a randomize site; re-verilate"
-                        " the model with the dv-solve it links");
-        }
-        std::vector<dvs_ref_t> refs(nVars);
-        for (uint32_t i = 0; i < nVars; ++i) {
-            refs[i].addr = *varps;
-            varps += vlDvsSetRef(refs[i], infos[i]);
-        }
+        const uint32_t nVars = static_cast<uint32_t>(problem.m_infos.size());
+        if (VL_UNLIKELY(dvs_handle_n_arrays(handle.m_handlep) != nArrays)) vlDvsReverilate();
+        std::vector<dvs_ref_t> refs = this->refs(problem, varps, nVarps);
         // dv-solve takes a seed of 0 as deterministic, without diversity sampling
         uint64_t seed = rng.rand64();
         if (VL_UNLIKELY(!seed)) seed = 1;
@@ -270,18 +342,18 @@ public:
                 }
             }
         }
-        log(imagep, size, refs.data(), nVars, static_cast<uint32_t>(nArrays), seed, result);
-        return report(result, constraints, nConstraints, nullptr);
+        log(&problem, refs.data(), nVars, static_cast<uint32_t>(nArrays), seed, result);
+        return report(result, problem, nullptr);
     }
-    // Warn of a failed solve of a site; return if it succeeded. For a solve across objects,
-    // 'parts' gives the constraints of each part, the first that of the site
-    static bool report(int result, const std::string* constraints, size_t nConstraints,
-                       const std::vector<std::pair<const std::string*, size_t>>* partsp) {
+    // Warn of a failed solve of the site of problem; return if it succeeded. For a solve
+    // across objects, 'parts' gives the problem of each part, the first that of the site
+    static bool report(int result, const VlDvsProblem& problem,
+                       const std::vector<const VlDvsProblem*>* partsp) {
         if (VL_LIKELY(result == DVS_RANDOMIZE_OK)) return true;
         if (result == DVS_RANDOMIZE_TOO_LARGE) {
             const std::string msg = "dv-solve could not solve the constraints of the"
                                     " randomize() call at "
-                                    + constraints[0]
+                                    + problem.m_site
                                     + ": an array size over 65535, arrays too large to"
                                       " solve together, more than 4096 objects, or more"
                                       " than 65535 stages of 'solve before'";
@@ -292,7 +364,7 @@ public:
         if (result == DVS_RANDOMIZE_ORDER_CYCLE) {
             const std::string msg = "dv-solve could not solve the constraints of the"
                                     " randomize() call at "
-                                    + constraints[0]
+                                    + problem.m_site
                                     + ": 'solve before' orders the elements of arrays in a"
                                       " circle at these sizes";
             VL_WARN_MT("", 0, "", msg.c_str());
@@ -302,56 +374,56 @@ public:
         if (result != DVS_RANDOMIZE_UNSAT) {
             const std::string msg = "dv-solve could not solve the constraints of the"
                                     " randomize() call at "
-                                    + constraints[0];
+                                    + problem.m_site;
             VL_WARN_MT("", 0, "", msg.c_str());
             return false;
         }
         if (!Verilated::threadContextp()->warnUnsatConstr()) return false;
         // There is no unsat core yet: list all the hard constraints of the site
         std::string msg
-            = "UNSATCONSTR: " + constraints[0] + ": Unsatisfied constraints in randomize() call";
+            = "UNSATCONSTR: " + problem.m_site + ": Unsatisfied constraints in randomize() call";
         VL_WARN_MT("", 0, "", msg.c_str());
-        const std::vector<std::pair<const std::string*, size_t>> site{{constraints, nConstraints}};
-        for (const auto& part : partsp ? *partsp : site) {
-            for (size_t i = 1; i + 1 < part.second; i += 2) {
-                if (part.first[i].empty()) continue;  // Not the user's: a rand_mode() hold
-                msg = "UNSATCONSTR: " + part.first[i] + ": Unsatisfied constraint";
-                if (!part.first[i + 1].empty()) msg += ": '" + part.first[i + 1] + "'";
+        const std::vector<const VlDvsProblem*> site{&problem};
+        for (const VlDvsProblem* const partp : partsp ? *partsp : site) {
+            for (const auto& cons : partp->m_constraints) {
+                msg = "UNSATCONSTR: " + cons.first + ": Unsatisfied constraint";
+                if (!cons.second.empty()) msg += ": '" + cons.second + "'";
                 VL_WARN_MT("", 0, "", msg.c_str());
             }
         }
         return false;
     }
     VerilatedMutex& partsMutex() VL_RETURN_CAPABILITY(m_partsMutex) { return m_partsMutex; }
-    // The handle of image of the object whose randc cycles are randc, opened on first use
-    static Handle& randcHandle(VlDvsRandc& randc, const CData* imagep, size_t size);
+    // The handle of the problem of text of the object whose randc cycles are randc, opened on
+    // first use
+    static Handle& randcHandle(VlDvsRandc& randc, const char* text, const VlDvsProblem& problem);
 };
 
 //======================================================================
 // VlDvsRandc
 
 struct VlDvsRandc::Handles final {
-    std::unordered_map<const CData*, std::unique_ptr<VlDvsHandles::Handle>> m_handles;
+    std::unordered_map<const char*, std::unique_ptr<VlDvsHandles::Handle>> m_handles;
 };
 
 VlDvsRandc::~VlDvsRandc() { delete m_handlesp; }
 
-VlDvsHandles::Handle& VlDvsHandles::randcHandle(VlDvsRandc& randc, const CData* imagep,
-                                                size_t size) {
+VlDvsHandles::Handle& VlDvsHandles::randcHandle(VlDvsRandc& randc, const char* text,
+                                                const VlDvsProblem& problem) {
     // The object's handles are used by its randomize() calls only, which do not overlap
     VlDvsRandc::Handles*& handlespr = randc.handlesr();
     if (!handlespr) handlespr = new VlDvsRandc::Handles;
-    return handle(handlespr->m_handles, imagep, size);
+    std::unique_ptr<Handle>& handlepr = handlespr->m_handles[text];
+    if (VL_UNLIKELY(!handlepr)) handlepr.reset(new Handle{problem.newHandlep()});
+    return *handlepr;
 }
 
 //======================================================================
 // VlDvsSite
 
-bool VlDvsSite::solve(VlRNG& rng, const CData* imagep, size_t size, const IData* infos,
-                      const std::string* constraints, size_t nConstraints, void* const* varps,
+bool VlDvsSite::solve(VlRNG& rng, const char* text, void* const* varps, size_t nVarps,
                       const VlDvsArray* arrays, size_t nArrays, VlDvsRandc* randcp) {
-    return VlDvsHandles::instance().solve(rng, imagep, size, infos, constraints, nConstraints,
-                                          varps, arrays, nArrays, randcp);
+    return VlDvsHandles::instance().solve(rng, text, varps, nVarps, arrays, nArrays, randcp);
 }
 
 //======================================================================
@@ -362,8 +434,7 @@ namespace {
 // The part of one object
 struct VlDvsPart final {
     VlDvsHandles::Handle* handlep;  // Of its problem
-    const std::string* constraints;  // Its location, then that and source of each constraint
-    size_t nConstraints;
+    const VlDvsProblem* problemp;  // Its problem
     QData inactive;  // Bit k: slot k is inactive
     std::vector<dvs_ref_t> refs;  // Of each problem variable
     std::vector<VlDvsArray> arrays;  // Of each problem array but the slot arrays
@@ -383,42 +454,28 @@ thread_local std::vector<VlDvsPartsContext> t_dvsPartsStack;
 
 void VlDvsParts::begin() { t_dvsPartsStack.emplace_back(); }
 
-bool VlDvsParts::add(const void* objp, const CData* imagep, size_t size, const IData* infos,
-                     const std::string* constraints, size_t nConstraints, QData inactive,
-                     void* const* varps, size_t nVarps, const VlDvsArray* arrays, size_t nArrays,
+bool VlDvsParts::add(const void* objp, const char* text, QData inactive, void* const* varps,
+                     size_t nVarps, const VlDvsArray* arrays, size_t nArrays,
                      const VlDvsSlot* slots, size_t nSlots) {
     VlDvsPartsContext& context = t_dvsPartsStack.back();
     if (!context.index.emplace(objp, context.parts.size()).second) return false;
-    VlDvsHandles::Handle& handle = VlDvsHandles::instance().handle(imagep, size);
-    const uint32_t nVars = dvs_handle_n_vars(handle.m_handlep);
+    VlDvsHandles::Site& site = VlDvsHandles::instance().site(text);
+    VlDvsHandles::Handle& handle = site.m_handle;
     VlDvsPart part{&handle,
-                   constraints,
-                   nConstraints,
+                   &site.m_problem,
                    inactive,
-                   std::vector<dvs_ref_t>(nVars),
+                   VlDvsHandles::refs(site.m_problem, varps, nVarps),
                    std::vector<VlDvsArray>(arrays, arrays + nArrays),
                    std::vector<VlDvsSlot>(slots, slots + nSlots)};
-    size_t nPassed = 0;
-    for (uint32_t i = 0; i < nVars; ++i) {
-        dvs_ref_t& ref = part.refs[i];
-        const size_t nArgs = vlDvsSetRef(ref, infos[i]);
-        if (!(infos[i] & VL_DVS_INFO_IMPORT) && nPassed < nVarps) {
-            ref.addr = varps[nPassed];
-            nPassed += nArgs;
-        }
-    }
     // Slot arrays and import arrays are passed no argument
     size_t nSlotArrays = 0;
     for (uint32_t i = 0; i < dvs_handle_n_arrays(handle.m_handlep); ++i) {
         nSlotArrays += dvs_handle_array_slot(handle.m_handlep, i) != DVS_NO_SLOT
                        || vlDvsArrayImport(handle.m_handlep, i);
     }
-    if (VL_UNLIKELY(nPassed != nVarps
-                    || dvs_handle_n_arrays(handle.m_handlep) != nArrays + nSlotArrays
+    if (VL_UNLIKELY(dvs_handle_n_arrays(handle.m_handlep) != nArrays + nSlotArrays
                     || dvs_handle_n_slots(handle.m_handlep) != nSlots)) {
-        VL_FATAL_MT("", 0, "",
-                    "dv-solve cannot open the problem of a randomize site; re-verilate"
-                    " the model with the dv-solve it links");
+        vlDvsReverilate();
     }
     context.parts.push_back(std::move(part));
     return true;
@@ -437,7 +494,7 @@ bool VlDvsParts::solve(VlRNG& rng) {
     // Of each problem array: its argument, or for a slot array nullptr and its slot, or for an
     // import array neither (its ref is {nullptr, 0}: dv-solve reads the exporter's)
     std::vector<std::vector<std::pair<const VlDvsArray*, const VlDvsSlot*>>> arrayArgs(nParts);
-    std::vector<std::pair<const std::string*, size_t>> constraints;
+    std::vector<const VlDvsProblem*> problems;
     bool hasArrays = false;
     for (size_t i = 0; i < nParts; ++i) {
         const VlDvsPart& part = context.parts[i];
@@ -485,7 +542,7 @@ bool VlDvsParts::solve(VlRNG& rng) {
         parts[i].refs = part.refs.data();
         parts[i].arrays = arrayRefs[i].data();
         parts[i].slots = slots[i].data();
-        constraints.emplace_back(part.constraints, part.nConstraints);
+        problems.push_back(part.problemp);
     }
     // dv-solve takes a seed of 0 as deterministic, without diversity sampling
     uint64_t seed = rng.rand64();
@@ -550,7 +607,7 @@ bool VlDvsParts::solve(VlRNG& rng) {
         }
     }
     VlDvsHandles::Handle& root = *context.parts[0].handlep;
-    handles.log(nullptr, 0, nullptr, 0, 0, seed, result, nParts);
+    handles.log(nullptr, nullptr, 0, 0, seed, result, nParts);
     if (result == DVS_RANDOMIZE_NULL) {
         // Warned once per site: the call fails each time
         const VerilatedLockGuard rootLock{root.m_mutex};
@@ -558,12 +615,11 @@ bool VlDvsParts::solve(VlRNG& rng) {
             root.m_nullWarned = true;
             const std::string msg = "dv-solve could not solve the constraints of the randomize()"
                                     " call at "
-                                    + context.parts[0].constraints[0]
+                                    + context.parts[0].problemp->m_site
                                     + ": a constraint reads a variable through a null handle";
             VL_WARN_MT("", 0, "", msg.c_str());
         }
         return false;
     }
-    return VlDvsHandles::report(result, context.parts[0].constraints,
-                                context.parts[0].nConstraints, &constraints);
+    return VlDvsHandles::report(result, *context.parts[0].problemp, &problems);
 }
