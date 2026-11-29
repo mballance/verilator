@@ -166,12 +166,23 @@ class ReloopVisitor final : public VNVisitor {
         }
         // Structurally identical apart from the constants. Compare in place with the constants
         // temporarily set to those of 'firstp', then restore them to 'first + delta * n'.
+        // A constant of the same width and signedness may differ in its type ('int' or
+        // 'logic signed [31:0]', as folded), which does not matter for a value with no X
+        std::vector<AstNodeDType*> dtypes;
         for (size_t i = 0; i < m_consts.size(); ++i) {
-            m_consts[i]->num().setLong(m_firstConsts[i]->toUInt());
+            AstConst* const constp = m_consts[i];
+            AstConst* const firstConstp = m_firstConsts[i];
+            constp->num().setLong(firstConstp->toUInt());
+            dtypes.push_back(constp->dtypep());
+            if (constp->width() == firstConstp->width()
+                && constp->isSigned() == firstConstp->isSigned()) {
+                constp->dtypep(firstConstp->dtypep());
+            }
         }
         const bool same = nodep->sameTree(firstp);
         for (size_t i = 0; i < m_consts.size(); ++i) {
             m_consts[i]->num().setLong(m_firstConsts[i]->toUInt() + m_deltas[i] * n);
+            m_consts[i]->dtypep(dtypes[i]);
         }
         return same;
     }

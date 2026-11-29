@@ -334,15 +334,17 @@ use the typical value.
 Array Out of Bounds
 -------------------
 
-Writing a memory element outside the bounds specified for the array may
-cause a different memory element inside the array to be written instead.
-For power-of-2 sized arrays, Verilator will give a width warning and the
-address. For non-power-of-2-sizes arrays, index 0 will be written.
+As IEEE 1800-2023 7.4.5 requires, writing an unpacked array element
+outside the bounds of the array does nothing, and reading one returns the
+default value of the element type (Table 7-1), 0 for a two-state type. For
+a four-state type the read returns X, which becomes the
+:vlopt:`--x-assign` value. The index is not reduced to the bits needed to
+address the array, so for example :code:`a[i+1]` with an :code:`int i`
+reads past the end and does not wrap to :code:`a[0]`. This also holds in
+constraints.
 
-Reading a memory element outside the bounds specified for the array will
-give a width warning and wrap around the power-of-2 size. For
-non-power-of-2 sizes, it will return an unspecified constant of the
-appropriate width.
+When a select of a multi-dimensional array is out of bounds in an outer
+dimension, the inner selects read the outer index 0 instead.
 
 
 Assertions

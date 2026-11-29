@@ -513,8 +513,10 @@ class UnknownVisitor final : public VNVisitor {
             // Note below has null backp(); the Edit function knows how to deal with that.
             const AstNodeDType* const nodeDtp = nodep->dtypep()->skipRefp();
             if (!lvalue
-                // Making a scalar would break if we're making an array
-                && VN_IS(nodeDtp, BasicDType)) {
+                // Making a scalar would break if we're making an array. A packed struct or
+                // array is a scalar too, so reads the Table 7-1 default (IEEE 1800-2023 7.4.5)
+                && (VN_IS(nodeDtp, BasicDType)
+                    || (nodeDtp->isIntegralOrPacked() && !VN_IS(nodeDtp, UnpackArrayDType)))) {
                 // ARRAYSEL(...) -> COND(LT(bit<maxbit), ARRAYSEL(...), {width{1'bx}})
                 VNRelinker replaceHandle;
                 nodep->unlinkFrBack(&replaceHandle);

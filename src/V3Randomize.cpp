@@ -1166,12 +1166,23 @@ class RandomizeVisitor final : public VNVisitor {
                 return isSimilarNode(withASp->fromp(), argASp->fromp())
                        && withIdxp->num().isCaseEq(argIdxp->num());
             }
-            // Index must be Sel type, extract VarRef using fromp()
-            if (!VN_IS(withASp->bitp(), Sel) || !VN_IS(argASp->bitp(), Sel)) return false;
-            const AstNodeExpr* const withIdxp = VN_AS(withASp->bitp(), Sel)->fromp();
-            const AstNodeExpr* const argIdxp = VN_AS(argASp->bitp(), Sel)->fromp();
+            // An index narrower than the address is extended, a wider one kept (V3Width,
+            // IEEE 1800-2023 7.4.5), or cut by a Sel if impure: compare what is under it
+            const auto underIdxp = [](const AstNodeExpr* idxp) {
+                while (true) {
+                    if (const AstSel* const selp = VN_CAST(idxp, Sel)) {
+                        idxp = selp->fromp();
+                    } else if (const AstNodeUniop* const extp = VN_CAST(idxp, Extend)) {
+                        idxp = extp->lhsp();
+                    } else if (const AstNodeUniop* const extp = VN_CAST(idxp, ExtendS)) {
+                        idxp = extp->lhsp();
+                    } else {
+                        return idxp;
+                    }
+                }
+            };
             return isSimilarNode(withASp->fromp(), argASp->fromp())
-                   && isSimilarNode(withIdxp, argIdxp);
+                   && isSimilarNode(underIdxp(withASp->bitp()), underIdxp(argASp->bitp()));
         }
         // Member of an unpacked struct (s.x)
         if (VN_IS(argExprp, StructSel) && VN_IS(withExprp, StructSel)) {

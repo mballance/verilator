@@ -3456,6 +3456,16 @@ class DvsProblemBuilder final {
                     addHard(guarded(guards, expr(cexprp->exprp())), cexprp->fileline());
                 }
             } else if (AstConstraintIf* const ifp = VN_CAST(itemp, ConstraintIf)) {
+                // A condition that is constant at this instance of the 'foreach' loops
+                // unrolled here: build only the arm it takes. The other arm may select out
+                // of range ('if (i > 0) a[i - 1].x'), which reads the Table 7-1 default
+                // (IEEE 1800-2023 7.4.5), here a null handle
+                if (AstConst* const constp = newBoundConstp(ifp->condp())) {
+                    const bool taken = constp->num().isNeqZero();
+                    VL_DO_DANGLING(constp->deleteTree(), constp);
+                    addItems(taken ? ifp->thensp() : ifp->elsesp(), guards);
+                    continue;
+                }
                 const Value cond = asBool(expr(ifp->condp()));
                 std::vector<Value> inner = guards;
                 inner.push_back(cond);

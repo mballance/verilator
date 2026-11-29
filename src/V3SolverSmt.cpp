@@ -61,6 +61,27 @@ VL_DEFINE_DEBUG_FUNCTIONS;
 
 class SmtUtil final {
 public:
+    // Returns MemberRef chain, with deepest VarRef being reference to deepestVarp
+    static AstNodeExpr* buildMemberRefExprp(AstNodeExpr* exprp, AstVar* deepestVarp) {
+        UASSERT_OBJ(VN_IS(exprp, MemberRef) || VN_IS(exprp, VarRef), exprp,
+                    "Should be MemberRef or VarRef");
+
+        AstNodeExpr* resExprp = nullptr;
+        if (const AstMemberRef* const memberRefp = VN_CAST(exprp, MemberRef)) {
+            resExprp = buildMemberRefExprp(memberRefp->fromp(), nullptr);
+            AstVar* varp = memberRefp->varp();
+            if (deepestVarp) varp = deepestVarp;
+            resExprp = new AstMemberRef{exprp->fileline(), resExprp, varp};
+        } else if (const AstVarRef* const varRefp = VN_CAST(exprp, VarRef)) {
+            AstVar* varp = varRefp->varp();
+            if (deepestVarp) varp = deepestVarp;
+            resExprp = new AstVarRef{exprp->fileline(), VN_AS(varp->user2p(), NodeModule), varp,
+                                     VAccess::READWRITE};
+        }
+
+        resExprp->user1(true);
+        return resExprp;
+    }
     // Walk up the extends chain from classp to find the nearest ancestor (starting
     // with classp itself) that has its own persistent VlRandomizer generator
     // variable (stored in AstClass::user3p()). That is normally classp itself, or
@@ -1877,6 +1898,76 @@ class ConstraintExprVisitor final : public VNVisitor {
             VL_DO_DANGLING(origp->deleteTree(), origp);
         }
     }
+    // IEEE 1800-2023 7.4.5 (7.4.6 in 1800-2017): reading an unpacked array with an
+    // out-of-bounds index gives the element type's default (Table 7-1); for the 2-state
+    // values the solver sees that is 0. 18.5.8.1 keeps this in constraints ("invalid or
+    // out-of-bounds array indices are not automatically eliminated"). Only a leaf
+    // integral element is checked here.
+    static bool isBoundCheckedElem(const AstNodeExpr* selp) {
+        const AstNodeDType* const dtp = selp->dtypep()->skipRefp();
+        return dtp->isIntegralOrPacked() && !VN_IS(dtp, UnpackArrayDType);
+    }
+    // Runtime condition, for an index the solver doesn't choose: index < size. Unsigned,
+    // so a negative index is out of range too. nullptr if always in range.
+    static AstNodeExpr* newInBoundsCondp(AstNodeExpr* indexp, AstNodeExpr* sizep,
+                                         uint32_t staticSize = 0) {
+        FileLine* const fl = indexp->fileline();
+        const int width = indexp->width();
+        if (!sizep) {
+            if (width < 32 && (1ULL << width) <= staticSize) return nullptr;
+            if (width > 64) return nullptr;
+            sizep = new AstConst{fl, AstConst::WidthedValue{}, width, staticSize};
+        } else if (width != sizep->width()) {
+            if (width > 32) {
+                VL_DO_DANGLING(sizep->deleteTree(), sizep);
+                return nullptr;
+            }
+            AstNodeExpr* const extp = new AstExtend{fl, indexp->cloneTreePure(false), 32};
+            extp->dtypeSetUInt32();
+            AstNodeExpr* const ltp = new AstLt{fl, extp, sizep};
+            return ltp;
+        }
+        return new AstLt{fl, indexp->cloneTreePure(false), sizep};
+    }
+    // Wrap an element read's SMT text in (ite (bvult IDX SIZE) READ (_ bv0 W)), for an
+    // index the solver chooses or a size it chooses. idxTextp and sizeTextp are SMT
+    // text of the same width.
+    static AstSFormatF* wrapSmtInBounds(AstNodeExpr* readp, AstNodeExpr* idxTextp,
+                                        AstNodeExpr* sizeTextp, int elemWidth) {
+        FileLine* const fl = readp->fileline();
+        VNRelinker handle;
+        readp->unlinkFrBack(&handle);
+        const std::string fmt = "(ite (bvult %s %s) %s (_ bv0 " + std::to_string(elemWidth) + "))";
+        AstSFormatF* const newp = new AstSFormatF{
+            fl, fmt, false, AstNode::addNext(AstNode::addNext(idxTextp, sizeTextp), readp)};
+        newp->user1(true);
+        handle.relink(newp);
+        return newp;
+    }
+    // Solver size variable of a size-constrained queue/dynamic array, if any
+    static AstVar* sizeVarOf(const AstNodeExpr* fromp) {
+        for (const AstNodeExpr* exprp = fromp; exprp;) {
+            if (const AstMemberRef* const refp = VN_CAST(exprp, MemberRef)) {
+                exprp = refp->fromp();
+            } else if (VN_IS(exprp, VarRef)) {
+                break;
+            } else {
+                return nullptr;  // Not a chain buildMemberRefExprp can rebuild
+            }
+        }
+        const AstVar* varp = nullptr;
+        if (const AstMemberRef* const refp = VN_CAST(fromp, MemberRef)) {
+            varp = refp->varp();
+        } else if (const AstVarRef* const refp = VN_CAST(fromp, VarRef)) {
+            varp = refp->varp();
+        }
+        return varp ? VN_CAST(varp->user4p(), Var) : nullptr;
+    }
+    void addCondition(AstNodeExpr* condp) {
+        if (!condp) return;
+        m_conditionp
+            = m_conditionp ? new AstLogAnd{condp->fileline(), m_conditionp, condp} : condp;
+    }
     void renameArrayExpr(AstSFormatF* const newp) const {
         if (m_structSel) {
             newp->name("%s.%s");
@@ -1917,6 +2008,13 @@ class ConstraintExprVisitor final : public VNVisitor {
                 return;
             }
         }
+        // Fixed-size array whose out-of-bounds reads must give 0 (see isBoundCheckedElem)
+        const AstUnpackArrayDType* const fixedDtp
+            = VN_CAST(nodep->fromp()->dtypep()->skipRefp(), UnpackArrayDType);
+        const bool boundCheck
+            = fixedDtp && !m_structSel && !m_nestedAccessp && isBoundCheckedElem(nodep);
+        const uint32_t elements = fixedDtp ? fixedDtp->elementsConst() : 0;
+        const int elemWidth = nodep->width();
         if (indexIsRand) {
             // Index depends on rand variable -- keep as SMT symbol.
             // Array index sort is 32-bit, so zero-extend narrower indices.
@@ -1926,13 +2024,26 @@ class ConstraintExprVisitor final : public VNVisitor {
                 extendp->user1(true);
                 indexp = extendp;
             }
+            const int indexWidth = indexp->width();
             handle.relink(indexp);
             AstSFormatF* const newp = editSMT(nodep, nodep->fromp(), indexp);
             renameArrayExpr(newp);
+            if (newp && boundCheck) {
+                AstNodeExpr* const idxTextp
+                    = VN_AS(newp->exprsp()->nextp(), NodeExpr)->cloneTreePure(false);
+                AstNodeExpr* const sizeTextp = new AstSFormatF{
+                    fl,
+                    "(_ bv" + std::to_string(elements) + " " + std::to_string(indexWidth) + ")",
+                    false, nullptr};
+                wrapSmtInBounds(newp, idxTextp, sizeTextp, elemWidth);
+            }
         } else {
             // Index is constant or non-rand -- format as hex literal.
             // Keep a pre-edit clone for the rand_mode hoist below.
             AstNodeExpr* const origp = nodep->cloneTree(false);
+            // The index is known when the constraint is built, so check it then
+            AstNodeExpr* const boundCondp
+                = boundCheck ? newInBoundsCondp(nodep->bitp(), nullptr, elements) : nullptr;
             AstNodeExpr* const indexp
                 = new AstSFormatF{fl, "#x%8x", false, nodep->bitp()->unlinkFrBack(&handle)};
             handle.relink(indexp);
@@ -1940,6 +2051,11 @@ class ConstraintExprVisitor final : public VNVisitor {
             renameArrayExpr(newp);
             if (!newp || !hoistRandModeOverSelectAndMember(newp, origp)) {
                 VL_DO_DANGLING(origp->deleteTree(), origp);
+            }
+            if (newp) {
+                addCondition(boundCondp);
+            } else if (boundCondp) {
+                VL_DO_DANGLING(boundCondp->deleteTree(), boundCondp);
             }
         }
     }
@@ -1958,7 +2074,8 @@ class ConstraintExprVisitor final : public VNVisitor {
         return classp && classp->user2p() == varp;
     }
     // Lift a rand_mode Cond above the (select ...) chain of a frozen array element.
-    bool hoistRandModeOverSelectAndMember(AstSFormatF* newp, AstNodeExpr* origp) {
+    bool hoistRandModeOverSelectAndMember(AstSFormatF* newp, AstNodeExpr* origp,
+                                          AstNodeExpr** hoistedpp = nullptr) {
         if (m_deferRandModeHoist) return false;
         // Only for selects yielding a non-array element (full chains)
         if (VN_IS(origp->dtypep()->skipRefp(), UnpackArrayDType)) return false;
@@ -1992,6 +2109,7 @@ class ConstraintExprVisitor final : public VNVisitor {
         hoistp->user1(true);  // Mark as formatted
         newp->replaceWith(hoistp);
         VL_DO_DANGLING(pushDeletep(newp), newp);
+        if (hoistedpp) *hoistedpp = hoistp;
         return true;
     }
     void visit(AstMemberRef* nodep) override {
@@ -2536,6 +2654,25 @@ class ConstraintExprVisitor final : public VNVisitor {
                                                        VCMethod::DYN_SIZE}
                                   : nullptr;
                 AstNodeExpr* const originalPinp = nodep->pinsp();
+                // Out-of-bounds reads give 0 (see isBoundCheckedElem). The size is the
+                // solver's size variable when the size is constrained (it is still
+                // being chosen), else the current size.
+                const bool boundCheck = !m_structSel && !m_nestedAccessp
+                                        && isBoundCheckedElem(nodep)
+                                        && nodep->pinsp()->width() == 32;
+                AstNodeExpr* sizeVarRefp = nullptr;
+                AstNodeExpr* runSizep = nullptr;  // Current size, if no size variable
+                AstNodeExpr* idxClonep = nullptr;  // Index before formatting, if not rand
+                if (boundCheck) {
+                    if (AstVar* const sizeVarp = sizeVarOf(nodep->fromp())) {
+                        sizeVarRefp = SmtUtil::buildMemberRefExprp(nodep->fromp(), sizeVarp);
+                    } else {
+                        runSizep = new AstCMethodHard{fl, nodep->fromp()->cloneTreePure(false),
+                                                      VCMethod::DYN_SIZE};
+                        runSizep->dtypeSetUInt32();
+                        if (!indexIsRand) idxClonep = nodep->pinsp()->cloneTreePure(false);
+                    }
+                }
                 iterateChildren(nodep);
                 AstNodeExpr* const pinp = nodep->pinsp()->unlinkFrBack();
                 AstSFormatF* newp;
@@ -2558,10 +2695,28 @@ class ConstraintExprVisitor final : public VNVisitor {
                 } else {
                     newp = createSolverArrDerefp(fl, nodep->fromp()->unlinkFrBack(), pinp);
                 }
+                const int elemWidth = nodep->width();
                 nodep->replaceWith(newp);
                 VL_DO_DANGLING(nodep->deleteTree(), nodep);
-                if (origp && !hoistRandModeOverSelectAndMember(newp, origp)) {
+                AstNodeExpr* readp = newp;
+                AstNodeExpr* const idxTextp
+                    = boundCheck ? VN_AS(newp->exprsp()->nextp(), NodeExpr)->cloneTreePure(false)
+                                 : nullptr;
+                if (origp && !hoistRandModeOverSelectAndMember(newp, origp, &readp)) {
                     VL_DO_DANGLING(origp->deleteTree(), origp);
+                }
+                if (idxClonep) {
+                    // Index known when the constraint is built: check it then
+                    VL_DO_DANGLING(idxTextp->deleteTree(), idxTextp);
+                    addCondition(newInBoundsCondp(idxClonep, runSizep));
+                    VL_DO_DANGLING(idxClonep->deleteTree(), idxClonep);
+                } else if (sizeVarRefp) {
+                    AstNodeExpr* const sizeTextp
+                        = VN_AS(iterateSubtreeReturnEdits(sizeVarRefp), NodeExpr);
+                    wrapSmtInBounds(readp, idxTextp, sizeTextp, elemWidth);
+                } else if (runSizep) {
+                    wrapSmtInBounds(readp, idxTextp, new AstSFormatF{fl, "#x%8x", false, runSizep},
+                                    elemWidth);
                 }
 
             } else if (indexIsRand) {
@@ -3233,7 +3388,7 @@ class SolverSmtLowering final : public V3SolverLowering {
                                                    AstNodeExpr* derefFromp = nullptr) {
         AstNodeExpr* sizeNodeExprp = nullptr;
         if (derefFromp) {
-            sizeNodeExprp = buildMemberRefExprp(derefFromp, sizeVarp);
+            sizeNodeExprp = SmtUtil::buildMemberRefExprp(derefFromp, sizeVarp);
         } else {
             sizeNodeExprp = new AstVarRef{fl, sizeVarp, VAccess::READ};
         }
@@ -3241,27 +3396,6 @@ class SolverSmtLowering final : public V3SolverLowering {
         AstGteS* const sizeGtep = new AstGteS{fl, sizeNodeExprp, new AstConst{fl, 0}};
         sizeGtep->user1(true);
         return new AstConstraintExpr{fl, sizeGtep};
-    }
-    // Returns MemberRef chain, with deepest VarRef being reference to deepestVarp
-    AstNodeExpr* buildMemberRefExprp(AstNodeExpr* exprp, AstVar* deepestVarp) {
-        UASSERT_OBJ(VN_IS(exprp, MemberRef) || VN_IS(exprp, VarRef), exprp,
-                    "Should be MemberRef or VarRef");
-
-        AstNodeExpr* resExprp = nullptr;
-        if (const AstMemberRef* const memberRefp = VN_CAST(exprp, MemberRef)) {
-            resExprp = buildMemberRefExprp(memberRefp->fromp(), nullptr);
-            AstVar* varp = memberRefp->varp();
-            if (deepestVarp) varp = deepestVarp;
-            resExprp = new AstMemberRef{exprp->fileline(), resExprp, varp};
-        } else if (const AstVarRef* const varRefp = VN_CAST(exprp, VarRef)) {
-            AstVar* varp = varRefp->varp();
-            if (deepestVarp) varp = deepestVarp;
-            resExprp = new AstVarRef{exprp->fileline(), VN_AS(varp->user2p(), NodeModule), varp,
-                                     VAccess::READWRITE};
-        }
-
-        resExprp->user1(true);
-        return resExprp;
     }
 
     static void addUpdateRandVarsStmts(AstFunc* const updatep, AstNode* const stmtsp) {
@@ -4338,8 +4472,10 @@ public:
                 // array is inherited; route VarRefs through their declaring
                 // class so V3Scope can resolve them.
                 if (wasCreated) {
-                    AstNodeExpr* const resizeVarRefp = buildMemberRefExprp(rootExprp, arrVarp);
-                    AstNodeExpr* const sizeExprp = buildMemberRefExprp(rootExprp, sizeVarp);
+                    AstNodeExpr* const resizeVarRefp
+                        = SmtUtil::buildMemberRefExprp(rootExprp, arrVarp);
+                    AstNodeExpr* const sizeExprp
+                        = SmtUtil::buildMemberRefExprp(rootExprp, sizeVarp);
                     // Append size >= 0 constraint so ConstraintExprVisitor processes it
                     capturedTreep->addNext(createSizeGteZeroConstraint(fl, sizeVarp, rootExprp));
                     AstCMethodHard* const resizep
@@ -4347,7 +4483,8 @@ public:
                     resizep->dtypep(methodp->findVoidDType());
                     resizeStmtsp = AstNode::addNext(resizeStmtsp, new AstStmtExpr{fl, resizep});
                 }
-                AstNodeExpr* const sizeNodeExprp = buildMemberRefExprp(rootExprp, sizeVarp);
+                AstNodeExpr* const sizeNodeExprp
+                    = SmtUtil::buildMemberRefExprp(rootExprp, sizeVarp);
                 methodp->replaceWith(sizeNodeExprp);
                 VL_DO_DANGLING(methodp->deleteTree(), methodp);
             }

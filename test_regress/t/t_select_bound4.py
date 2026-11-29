@@ -15,6 +15,9 @@ test.compile(verilator_flags2=["--stats"])
 
 test.execute()
 
-test.file_grep(test.stats, r'Unknowns, else branches created\s+(\d+)', 0)
+# q[i] for i of 2 and 3 is out of range (IEEE 1800-2023 7.4.5): the push_back() and the
+# pop_front() keep their side effects in an else branch each. Before the int index was kept
+# at 32 bits it was cut to 1 bit and wrapped, so there was no bounds check and no else.
+test.file_grep(test.stats, r'Unknowns, else branches created\s+(\d+)', 2)
 
 test.passes()
