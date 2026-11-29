@@ -14,8 +14,7 @@ test.scenarios('vlt')
 if not test.have_dv_solve:
     test.skip("Verilator not configured with dv-solve")
 
-test.compile(verilator_flags2=['--solver-dvs', '-Wno-fatal'],
-             expect_filename=test.golden_filename)
+test.compile(verilator_flags2=['--solver-dvs', '-Wno-fatal'], expect_filename=test.golden_filename)
 
 test.execute()
 
