@@ -334,14 +334,13 @@ use the typical value.
 Array Out of Bounds
 -------------------
 
-As IEEE 1800-2023 7.4.5 requires, writing an unpacked array element
-outside the bounds of the array does nothing, and reading one returns the
-default value of the element type (Table 7-1), 0 for a two-state type. For
-a four-state type the read returns X, which becomes the
-:vlopt:`--x-assign` value. The index is not reduced to the bits needed to
-address the array, so for example :code:`a[i+1]` with an :code:`int i`
-reads past the end and does not wrap to :code:`a[0]`. This also holds in
-constraints.
+As IEEE 1800-2023 7.4.5 requires, writing an unpacked array element outside
+the bounds of the array does nothing, and reading one returns the default
+value of the element type (Table 7-1), 0 for a two-state type. For a
+four-state type the read returns X, which becomes the :vlopt:`--x-assign`
+value. The index is not reduced to the bits needed to address the array, so
+for example ``a[i+1]`` with an ``int i`` reads past the end and does not
+wrap to ``a[0]``. This also holds in constraints.
 
 When a select of a multi-dimensional array is out of bounds in an outer
 dimension, the inner selects read the outer index 0 instead.
