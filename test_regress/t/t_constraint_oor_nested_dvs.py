@@ -12,9 +12,7 @@ import vltest_bootstrap
 test.scenarios('vlt')
 test.top_filename = 't/t_constraint_oor_nested.v'
 # Same as t_constraint_oor_nested, on the dvs back-end
-# --solver-dvs does not support a non-constant index into another object's array of
-# class handles (m_mid.m_arr[k]); that part is left out
-test.verilator_flags3 += ['--solver-dvs', '+define+NO_GLOBAL_VAR_INDEX']
+test.verilator_flags3 += ['--solver-dvs']
 
 if not test.have_dv_solve:
     test.skip("Verilator not configured with dv-solve")

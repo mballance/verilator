@@ -540,6 +540,16 @@ class UnknownVisitor final : public VNVisitor {
                 replaceHandle.relink(newp);
                 // Added X's, tristate them too
                 iterate(newp);
+            } else if (!lvalue && VN_IS(nodeDtp, ClassRefDType)) {
+                // A class handle reads null (IEEE 1800-2023 7.4.5)
+                // ARRAYSEL(...) -> COND(LT(bit<maxbit), ARRAYSEL(...), null)
+                VNRelinker replaceHandle;
+                nodep->unlinkFrBack(&replaceHandle);
+                AstNode* const newp
+                    = new AstCond{nodep->fileline(), condp, nodep,
+                                  new AstConst{nodep->fileline(), AstConst::Null{}}};
+                UINFOTREE(9, newp, "", "_new");
+                replaceHandle.relink(newp);
             } else if (!lvalue) {  // Mid-multidimension read, just use zero
                 // ARRAYSEL(...) -> ARRAYSEL(COND(LT(bit<maxbit), bit, 0))
                 VNRelinker replaceHandle;

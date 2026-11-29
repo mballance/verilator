@@ -809,6 +809,14 @@ class RandomizeMarkVisitor final : public VNVisitor {
     void visit(AstNodeExpr* nodep) override {
         iterateChildrenConst(nodep);
         if (!m_constraintExprGenp && !m_inStdWith) return;
+        // A comparison of class handles is a state value: randomize() never changes a handle
+        // (IEEE 1800-2023 18.4), so a guard like 'h != null' is known before the solve
+        if (const AstNodeBiop* const biopp = VN_CAST(nodep, NodeBiop)) {
+            if (biopp->lhsp()->isClassHandleValue() && biopp->rhsp()->isClassHandleValue()) {
+                nodep->user1(false);
+                return;
+            }
+        }
         nodep->user1((nodep->op1p() && nodep->op1p()->user1())
                      || (nodep->op2p() && nodep->op2p()->user1())
                      || (nodep->op3p() && nodep->op3p()->user1())

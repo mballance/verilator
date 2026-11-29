@@ -11,6 +11,9 @@
 //   read of m_mid.m_arr[k].m_x with k out of range
 // - in a member of an out-of-range element: 's[k].arr[j]' with k or j out of
 //   range
+// An out-of-range element of an array of class handles is null, so a read
+// through it, like one through a null element in range, fails randomize()
+// unless a guard rules it out (18.5.12)
 
 // verilog_format: off
 `define stop $stop
@@ -47,6 +50,49 @@ class GlobalOrder;
   endfunction
 endclass
 
+// Reads guarded by a state condition on the handle
+class Guarded;
+  rand Middle m_mid;
+  rand int y;
+  rand int z;
+  int k;
+  constraint c {
+    if (m_mid.m_arr[k] != null) y == m_mid.m_arr[k].m_x;
+    else y == 77;
+    (m_mid.m_arr[k] != null) -> z == m_mid.m_arr[k].m_x + 1;
+    (m_mid.m_arr[k] == null) -> z == 78;
+  }
+  function new;
+    m_mid = new;
+  endfunction
+endclass
+
+// An array of handles of this object
+class Own;
+  rand Inner m_arr[3];
+  rand int y;
+  int k;
+  constraint c {y == m_arr[k].m_x;}
+  function new;
+    foreach (m_arr[i]) m_arr[i] = new;
+  endfunction
+endclass
+
+// A queue of handles of this object
+class OwnQ;
+  rand Inner m_q[$];
+  rand int y;
+  int k;
+  constraint c {y == m_q[k].m_x;}
+  function new;
+    Inner inner;
+    repeat (3) begin
+      inner = new;
+      m_q.push_back(inner);
+    end
+  endfunction
+endclass
+
 typedef struct {rand int arr[4];} sa_t;
 
 class StructArr;
@@ -64,6 +110,9 @@ module t;
   initial begin
     automatic GlobalOrder g = new;
     automatic StructArr sa = new;
+    automatic Guarded gd = new;
+    automatic Own own = new;
+    automatic OwnQ ownq = new;
 
     g.k = 1;
     `checkd(g.randomize(), 1);
@@ -72,13 +121,68 @@ module t;
     if (g.m_mid.m_arr[1].m_x >= g.m_mid.m_arr[2].m_x) `stop;
 `ifndef NO_GLOBAL_VAR_INDEX
     `checkd(g.y, 5);
+    // Out of range: a read through a null handle, so randomize() fails and
+    // leaves y as it was
     g.k = 3;
-    `checkd(g.randomize(), 1);
-    `checkd(g.y, 0);
+    `checkd(g.randomize(), 0);
+    `checkd(g.y, 5);
     g.k = -1;
+    `checkd(g.randomize(), 0);
+    `checkd(g.y, 5);
+    // A null element in range
+    g.k = 2;
+    g.m_mid.m_arr[2] = null;
+    `checkd(g.randomize(), 0);
+    `checkd(g.y, 5);
+    g.m_mid.m_arr[2] = new;
     `checkd(g.randomize(), 1);
-    `checkd(g.y, 0);
+    `checkd(g.y, g.m_mid.m_arr[2].m_x);
+
+    gd.k = 1;
+    `checkd(gd.randomize(), 1);
+    `checkd(gd.y, gd.m_mid.m_arr[1].m_x);
+    `checkd(gd.z, gd.m_mid.m_arr[1].m_x + 1);
+    gd.k = 3;
+    `checkd(gd.randomize(), 1);
+    `checkd(gd.y, 77);
+    `checkd(gd.z, 78);
+    gd.k = -1;
+    `checkd(gd.randomize(), 1);
+    `checkd(gd.y, 77);
+    `checkd(gd.z, 78);
+    gd.k = 0;
+    gd.m_mid.m_arr[0] = null;
+    `checkd(gd.randomize(), 1);
+    `checkd(gd.y, 77);
+    `checkd(gd.z, 78);
 `endif
+
+    own.k = 2;
+    `checkd(own.randomize(), 1);
+    `checkd(own.y, own.m_arr[2].m_x);
+    own.y = 42;
+    own.k = 3;
+    `checkd(own.randomize(), 0);
+    `checkd(own.y, 42);
+    own.k = -1;
+    `checkd(own.randomize(), 0);
+    `checkd(own.y, 42);
+    own.k = 1;
+    own.m_arr[1] = null;
+    `checkd(own.randomize(), 0);
+    `checkd(own.y, 42);
+
+    ownq.k = 2;
+    `checkd(ownq.randomize(), 1);
+    `checkd(ownq.y, ownq.m_q[2].m_x);
+    ownq.y = 42;
+    ownq.k = 3;
+    `checkd(ownq.randomize(), 0);
+    `checkd(ownq.y, 42);
+    ownq.k = 0;
+    ownq.m_q[0] = null;
+    `checkd(ownq.randomize(), 0);
+    `checkd(ownq.y, 42);
 
     sa.k = 2;
     sa.j = 3;
