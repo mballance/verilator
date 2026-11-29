@@ -22,13 +22,11 @@ cpps = test.glob_some(test.obj_dir + "/*.cpp")
 # Soft constraints in a dv-solve foreach: each instance a priority of its own
 test.file_grep_any(cpps, r'\(flags explicit soft-iter\)')
 # Fixed-size arrays with soft constraints in their 'foreach' are problem arrays
-for name in ['a', 'a2', 'n1', 'n2', 'sf', 'ds', 'ds2', 'da']:
+# (and with a descending dimension, its leaves in the order of the 'foreach')
+for name in ['a', 'a2', 'n1', 'n2', 'sf', 'ds', 'ds2', 'da', 'd', 'm']:
     test.file_grep_any(cpps, r'\(array ' + name + r' u\d+')
 test.file_grep_any(cpps, r'\(foreach n2 1')
-# A descending dimension: a variable per element, in the order of the 'foreach'
-for name in ['d', 'm']:
-    test.file_grep_any(cpps, r'\(var \|' + name + r'\[1\]\| u\d+\)')
-    for cpp in cpps:
-        test.file_grep_not(cpp, r'\(array ' + name + r' ')
+# The bits of a vector: unrolled, from the left index
+test.file_grep_any(cpps, r"\(soft \(== xv 32'sd3\)")
 
 test.passes()

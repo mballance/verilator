@@ -120,6 +120,15 @@ const AstNodeDType* dvsNestedLeafDTypep(const AstNodeDType* dtypep,
 std::vector<const AstNodeDType*> dvsNestedElemDTypes(const AstNodeDType* dtypep,
                                                      const DvsNestVias& vias) VL_MT_DISABLED;
 
+// Whether dtypep, a fixed-size unpacked dimension, descends ('[3:0]': a 'foreach' goes from
+// its left index, IEEE 1800-2023 12.7.3)
+bool dvsDescends(const AstUnpackArrayDType* dtypep) VL_MT_DISABLED;
+
+// The descending fixed-size dimensions of dtypep, a nested array (dvsNestedDims) through vias:
+// bit d of dimension d, the outermost 0. Its leaves, and its rows, are in the order of a
+// 'foreach' (VlDvsNest in verilated_solver_dvs.h), from the end of such a dimension.
+uint64_t dvsNestedDescMask(const AstNodeDType* dtypep, const DvsNestVias& vias) VL_MT_DISABLED;
+
 // Why the builder cannot solve a nested array of dtypep (dvsNestedDims) through vias, its
 // leaves random if rand, or "" if it can
 std::string dvsNestedUnsupported(const AstNodeDType* dtypep, bool rand,

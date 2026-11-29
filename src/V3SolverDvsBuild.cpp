@@ -68,23 +68,23 @@
 //    every class site, since __VBasicRand skips it (AstVar::user3()).
 //
 // A random fixed-size unpacked array of integral leaves of at most 64 bits, not
-// randc and without a rand_mode() bit, is a problem array of its leaves in
-// storage order, of the array's size (not random), passed as a view of the
-// variable (vlDvsFixed), when every read of it can be so (FixedScan): a leaf, a
-// 'foreach' over all its dimensions, a reduction or 'inside' set over one of one
-// dimension, an unguarded 'unique' of it whole, and 'solve before' of it whole
-// or of a leaf at constant indices. A 'foreach' over it is a dv-solve foreach
-// over its leaves, each loop variable its leaf's index in its dimension
-// ((idx / stride) % size + low index); a leaf at the loop variables is the leaf
-// of the loop, one at other indices the leaf at that index (0 out of range, as
+// randc and without a rand_mode() bit, is a problem array of its leaves in the
+// order of a 'foreach' over all its dimensions (IEEE 1800-2023 12.7.3: the
+// leftmost dimension outermost, each from its left index, so a descending one
+// from the end of its storage), of the array's size (not random), passed as a
+// view of the variable (vlDvsFixed), when every read of it can be so
+// (FixedScan): a leaf, a 'foreach' over all its dimensions, a reduction or
+// 'inside' set over one of one dimension, an unguarded 'unique' of it whole,
+// and 'solve before' of it whole or of a leaf at constant indices. A 'foreach'
+// over it is a dv-solve foreach over its leaves, each loop variable its leaf's
+// index in its dimension (low index + k, k = (idx / stride) % size; left index
+// - k if the dimension descends); a leaf at the loop variables is the leaf of
+// the loop, one at other indices the leaf at that index (0 out of range, as
 // below; of several dimensions, each a constant or the loop variable of its
 // dimension). Its body has no 'dist', 'unique', 'solve before' or function of
-// bits, nor a soft constraint where a dimension descends ('[3:0]': the 'foreach'
-// goes from the left index, dv-solve in storage order, and the order sets the
-// soft priorities, below), and reads the loop variables only through operators
-// and indices of such arrays. Not in the
-// part of a class, whose layout exports each leaf, nor for randomize(null) or a
-// site solved on the bit-blast engine.
+// bits, and reads the loop variables only through operators and indices of such
+// arrays. Not in the part of a class, whose layout exports each leaf, nor for
+// randomize(null) or a site solved on the bit-blast engine.
 //
 // Any other 'foreach' is unrolled over the declared indices of the array (or the
 // bits of a vector), and any other fixed-size array is a variable per leaf. While
@@ -159,10 +159,13 @@
 //
 // A nested array (dynamic arrays, queues and fixed-size unpacked arrays of
 // them, one dimension dynamic at least) is a problem array of its leaves in
-// row-major order (one per rand member of unpacked structs), and STATE ones of
+// row-major order, a descending fixed-size dimension from the end of its storage
+// so that this is the order of a 'foreach' (one per rand member of unpacked
+// structs), and STATE ones of
 // each leaf's index in each dimension and of the size of each row (Nested). A
 // 'foreach' over all its dimensions is a dv-solve foreach over the leaves,
-// each loop variable the leaf's index; over its first, one over the rows. The
+// each loop variable the leaf's index; over its first, one over the rows (the
+// loop variable the last index less the loop index, if that descends). The
 // leaf at the loop's indices is the leaf of the loop; at any other indices, an
 // OR over the leaves of each one's value if its indices are those, 0 if none.
 // Its size() outside a 'foreach' over it is the size of a RAND array of its
@@ -409,6 +412,9 @@ class DvsProblemBuilder final {
     std::map<const AstVar*, uint32_t> m_loopLevels;  // Level of each loop variable of a
                                                      // 'foreach' over a dynamic array
     std::set<const AstVar*> m_slotLoopVars;  // Those of a 'foreach' over an array of handles
+    // The loop variable of a 'foreach' over the rows of a nested array whose outer dimension
+    // is fixed-size and descends: its last index (the rows from it, dvsNestedDescMask)
+    std::map<const AstVar*, uint32_t> m_rowsLast;
     std::vector<AstVar*> m_mirrors;  // Site part: the object's arrays of handles iterated
     struct HiddenSlot final {  // A handle selected by a state index (hiddenSlot)
         AstNodeExpr* exprp;  // The selection, foreach loop variables bound; owned
@@ -447,6 +453,9 @@ class DvsProblemBuilder final {
     // In a reduction over one of m_fixeds: 'item.index' has its own signedness, as the
     // constant of the unrolled form has
     bool m_itemFixed = false;
+    // In a reduction over one of m_fixeds that descends: its last index from the low one, as
+    // 'item.index' is the index from the low one, the leaves from its end (fixedDescMask)
+    int64_t m_itemFixedLast = -1;
     // What the text form holds besides the problem (dvs_text_meta_t)
     std::vector<std::string> m_files;  // The site's files, its own first
     std::map<std::string, uint32_t> m_fileIds;  // Index of each of m_files
@@ -980,14 +989,34 @@ class DvsProblemBuilder final {
         }
         return dims;
     }
-    // Whether each unpacked dimension of dtypep ascends ([0:3], as 'int a[4]'), so that a
-    // 'foreach' over all of them goes in storage order (IEEE 1800-2023 12.7.3: from the left
-    // index to the right one, the leftmost dimension outermost)
-    static bool ascendingDims(const AstNodeDType* dtypep) {
-        for (const AstUnpackArrayDType* const dimp : unpackedDims(dtypep)) {
-            if (dimp->declRange().left() > dimp->declRange().right()) return false;
+    // The descending dimensions of dtypep, a fixed-size unpacked array ('[3:0]'): bit d of
+    // dimension d, the outermost 0 (vlDvsFixed). A 'foreach' goes from the left index to the
+    // right one, the leftmost dimension outermost (IEEE 1800-2023 12.7.3), and so do its
+    // leaves in the problem array: from the end of the storage of a descending dimension.
+    static uint64_t fixedDescMask(const AstNodeDType* dtypep) {
+        uint64_t mask = 0;
+        const std::vector<const AstUnpackArrayDType*> dims = unpackedDims(dtypep);
+        for (size_t d = 0; d < dims.size(); ++d) {
+            if (dvsDescends(dims[d])) mask |= uint64_t{1} << d;
         }
-        return true;
+        return mask;
+    }
+    // Of index, an index from the low one in dimp (in range), its place in the order of the
+    // problem array (fixedDescMask)
+    static uint64_t fixedPlace(const AstUnpackArrayDType* dimp, uint64_t index) {
+        return dvsDescends(dimp) ? dimp->elementsConst() - 1 - index : index;
+    }
+    // Of index, an unsigned index from the low one in dimp, its place in the order of the
+    // problem array: of a descending dimension, the last index less it, at 32 bits or more,
+    // so an index out of range is still out of range
+    Value fixedPlace(const AstUnpackArrayDType* dimp, Value index) {
+        if (!dvsDescends(dimp)) return index;
+        if (index.width < 32) {
+            index = {dvs_builder_expr_extend(m_builderp, index.expr, index.width, 32, 0), 32,
+                     false, false};
+        }
+        return binary(DVS_BIN_SUB, constant(dimp->elementsConst() - 1, index.width, false), index,
+                      false);
     }
     // The leaves of an element of dimension dim of dims
     static uint32_t leafStride(const std::vector<const AstUnpackArrayDType*>& dims, size_t dim) {
@@ -1024,7 +1053,7 @@ class DvsProblemBuilder final {
         const RandomizeMode mode = {.asUQuad = varp->user1()};
         if (mode.usesMode) return false;
         const std::vector<const AstUnpackArrayDType*> dims = unpackedDims(varp->dtypep());
-        if (dims.empty()) return false;
+        if (dims.empty() || dims.size() > 64) return false;  // 64: fixedDescMask
         const AstNodeDType* const leafp = dims.back()->subDTypep()->skipRefToEnump();
         return leafp->isIntegralOrPacked() && !dvsUnpackedStructp(leafp)
                && leafp->width() <= VL_QUADSIZE && dvsRandVarUnsupported(varp, false).empty();
@@ -1040,8 +1069,8 @@ class DvsProblemBuilder final {
         while (const AstArraySel* const selp = VN_CAST(nodep, ArraySel)) nodep = selp->fromp();
         return fixedRef(nodep);
     }
-    // Problem array of varp, one of m_fixeds: its leaves in storage order, of the size of the
-    // array, passed as a view of the variable (vlDvsFixed)
+    // Problem array of varp, one of m_fixeds: its leaves in the order of a 'foreach' over it
+    // (fixedDescMask), of the size of the array, passed as a view of the variable (vlDvsFixed)
     uint32_t fixedArrayId(AstVar* varp) {
         const auto it = m_arrayIds.find({varp, {}});
         if (it != m_arrayIds.end()) return it->second;
@@ -1068,6 +1097,12 @@ class DvsProblemBuilder final {
             value = binary(DVS_BIN_MOD, value, constant(dims[loop.dim]->elementsConst(), 32, true),
                            false);
         }
+        // From the left index (fixedDescMask)
+        if (dvsDescends(dims[loop.dim])) {
+            const int left = dims[loop.dim]->declRange().left();
+            return binary(DVS_BIN_SUB, constant(static_cast<uint32_t>(left), 32, true), value,
+                          false);
+        }
         if (const int lo = dims[loop.dim]->declRange().lo()) {
             value
                 = binary(DVS_BIN_ADD, value, constant(static_cast<uint32_t>(lo), 32, true), false);
@@ -1085,7 +1120,8 @@ class DvsProblemBuilder final {
         return indices;
     }
     // Of nodep, a select of a leaf of varp (one of m_fixeds) at constant indices: the leaf's
-    // index in storage order; -1 if an index is out of range, or -2 if one is not a constant
+    // index in the problem array (fixedDescMask); -1 if an index is out of range, or -2 if one
+    // is not a constant
     int64_t fixedLeaf(AstNodeExpr* nodep, const AstVar* varp) {
         const std::vector<const AstUnpackArrayDType*> dims = unpackedDims(varp->dtypep());
         const std::vector<AstNodeExpr*> indices = fixedIndices(nodep, varp);
@@ -1096,8 +1132,11 @@ class DvsProblemBuilder final {
             if (!indexp) return -2;
             const uint64_t index = indexp->num().toUQuad();
             VL_DO_DANGLING(indexp->deleteTree(), indexp);
-            if (index >= static_cast<uint64_t>(dims[d]->elementsConst())) inRange = false;
-            leaf += static_cast<int64_t>(index * leafStride(dims, d));
+            if (index >= static_cast<uint64_t>(dims[d]->elementsConst())) {
+                inRange = false;
+                continue;
+            }
+            leaf += static_cast<int64_t>(fixedPlace(dims[d], index) * leafStride(dims, d));
         }
         return inRange ? leaf : -1;
     }
@@ -1125,14 +1164,14 @@ class DvsProblemBuilder final {
         if (dims.size() == 1) {
             AstConst* const indexp = newBoundConstp(indices[0]);
             // A choice over the elements, at their sizes (dv-solve)
-            if (!indexp) return elemValue(id, asUnsigned(expr(indices[0])));
+            if (!indexp) return elemValue(id, fixedPlace(dims[0], asUnsigned(expr(indices[0]))));
             const uint64_t index = indexp->num().toUQuad();
             VL_DO_DANGLING(indexp->deleteTree(), indexp);
             if (index >= static_cast<uint64_t>(dims[0]->elementsConst())) return zero;
-            return elemValue(id, constant(index, 32, true));
+            return elemValue(id, constant(fixedPlace(dims[0], index), 32, true));
         }
         uint64_t leaf = 0;  // Of the constant indices
-        Value sum{};  // Of the loop variables
+        Value sum{};  // Of the loop variables: their leaf's places in the problem array
         bool summed = false;
         for (size_t d = 0; d < dims.size(); ++d) {
             const uint32_t stride = leafStride(dims, d);
@@ -1154,7 +1193,7 @@ class DvsProblemBuilder final {
             const uint64_t index = indexp->num().toUQuad();
             VL_DO_DANGLING(indexp->deleteTree(), indexp);
             if (index >= static_cast<uint64_t>(dims[d]->elementsConst())) return zero;
-            leaf += index * stride;
+            leaf += fixedPlace(dims[d], index) * stride;
         }
         const Value base = constant(leaf, 32, true);
         if (!summed) return elemValue(id, base);
@@ -1981,16 +2020,23 @@ class DvsProblemBuilder final {
         // A member of unpacked structs, as its own argument
         AstNodeExpr* refp = newPathp(flp, arg, VAccess::READWRITE);
         if (arg.fixed) {
-            AstCExpr* const cexprp = new AstCExpr{flp, "vlDvsFixed("};
+            const uint64_t desc = fixedDescMask(arg.varp->dtypep());
+            AstCExpr* const cexprp = new AstCExpr{
+                flp, desc ? "vlDvsFixed<" + std::to_string(desc) + "ULL>(" : "vlDvsFixed("};
             cexprp->add(refp);
             cexprp->add(")");
             return cexprp;
         }
-        // A nested array through members of unpacked structs: a view with their accessors
-        if (arg.nest != Arg::Nest::NONE && !arg.vias.empty()) {
+        // A nested array through members of unpacked structs, or with a descending dimension:
+        // a view with their accessors, in the order of a 'foreach' (dvsNestedDescMask)
+        const uint64_t nestDesc
+            = arg.nest != Arg::Nest::NONE ? dvsNestedDescMask(refp->dtypep(), arg.vias) : 0;
+        if (arg.nest != Arg::Nest::NONE && (!arg.vias.empty() || nestDesc)) {
             const std::vector<const AstNodeDType*> elems
                 = dvsNestedElemDTypes(arg.varp->dtypep(), arg.vias);
-            AstCExpr* const viap = new AstCExpr{flp, "vlDvsNestVia("};
+            AstCExpr* const viap
+                = new AstCExpr{flp, nestDesc ? "vlDvsNestVia<" + std::to_string(nestDesc) + "ULL>("
+                                             : "vlDvsNestVia("};
             viap->add(refp);
             for (size_t dim = 0; dim < arg.vias.size(); ++dim) {
                 const AstMemberDType* const memberp = arg.vias[dim];
@@ -2506,7 +2552,14 @@ class DvsProblemBuilder final {
             m_itemp = &item;
             m_itemLevel = level;
             VL_RESTORER(m_itemFixed);
+            VL_RESTORER(m_itemFixedLast);
             m_itemFixed = fixedRef(nodep->fromp()) != nullptr;
+            m_itemFixedLast = -1;
+            if (m_itemFixed) {
+                const AstUnpackArrayDType* const dimp
+                    = unpackedDims(fixedRef(nodep->fromp())->dtypep())[0];
+                if (dvsDescends(dimp)) m_itemFixedLast = dimp->elementsConst() - 1;
+            }
             const Value body = withp ? expr(VN_AS(withp->exprp(), NodeExpr)) : item;
             --m_levels;
             return {dvs_builder_expr_reduce(m_builderp, op, id, level, body.expr), body.width,
@@ -2691,6 +2744,11 @@ class DvsProblemBuilder final {
             if (fixedIt != m_fixedLoops.end()) return fixedLoopValue(fixedIt->second);
             const auto keyIt = m_loopKeys.find(varp);
             if (keyIt != m_loopKeys.end()) return elemValue(keyIt->second, loopIndex(it->second));
+            const auto rowsIt = m_rowsLast.find(varp);
+            if (rowsIt != m_rowsLast.end()) {
+                return binary(DVS_BIN_SUB, constant(rowsIt->second, 32, true),
+                              loopIndex(it->second), false);
+            }
             // The index of a 'foreach' over a dynamic array, an int
             UASSERT_OBJ(nodep->width() == 32, nodep, "Loop variable not an int");
             return loopIndex(it->second);
@@ -2742,8 +2800,14 @@ class DvsProblemBuilder final {
                                              : nullptr;
             if (rowsOfp) {
                 // The size of a row of a nested array, a state value (V3SolverDvs, as the SMT
-                // back-end)
-                return elemValue(nested(rowsOfp, nullptr, vias).rowsId, expr(indices[0]));
+                // back-end); the rows of a descending outer dimension from its end
+                const uint32_t rowsId = nested(rowsOfp, nullptr, vias).rowsId;
+                const AstUnpackArrayDType* const outerp
+                    = VN_CAST(rowsOfp->dtypep()->skipRefp(), UnpackArrayDType);
+                if (outerp && dvsDescends(outerp)) {
+                    return elemValue(rowsId, fixedPlace(outerp, asUnsigned(expr(indices[0]))));
+                }
+                return elemValue(rowsId, expr(indices[0]));
             }
             if (callp->method() == VCMethod::DYN_SIZE && dvsNestedDims(callp->fromp()->dtypep())) {
                 Nested& group = nested(callp->fromp());
@@ -2772,7 +2836,10 @@ class DvsProblemBuilder final {
         }
         case VNType::LambdaArgRef:
             if (VN_AS(nodep, LambdaArgRef)->index()) {
-                const Value index = loopIndex(m_itemLevel);
+                Value index = loopIndex(m_itemLevel);
+                if (m_itemFixed && m_itemFixedLast >= 0) {
+                    index = binary(DVS_BIN_SUB, constant(m_itemFixedLast, 32, true), index, false);
+                }
                 return m_itemFixed && !nodep->isSigned() ? asUnsigned(index) : index;
             }
             return *m_itemp;
@@ -3556,6 +3623,11 @@ class DvsProblemBuilder final {
             m_loopLevels[varps[dim]] = level;
             if (varps.size() > 1) m_loopKeys[varps[dim]] = group.indexIds[dim];
         }
+        const AstUnpackArrayDType* const outerp
+            = VN_CAST(headerp->fromp()->dtypep()->skipRefp(), UnpackArrayDType);
+        if (varps.size() == 1 && outerp && dvsDescends(outerp)) {
+            m_rowsLast[varps[0]] = outerp->elementsConst() - 1;
+        }
         dvs_builder_foreach_begin(m_builderp, varps.size() > 1 ? group.leafIds[0] : group.rowsId,
                                   level);
         addItems(nodep->bodyp(), guards);
@@ -3563,6 +3635,7 @@ class DvsProblemBuilder final {
         for (AstVar* const varp : varps) {
             m_loopLevels.erase(varp);
             m_loopKeys.erase(varp);
+            m_rowsLast.erase(varp);
         }
         if (outer) m_foreachArrays.erase(group.rowsId);
         --m_levels;
@@ -3855,9 +3928,8 @@ public:
     // dimension, an unguarded 'unique' of it whole, or a 'solve before' of it whole or of a
     // leaf at constant indices. A leaf of one of several dimensions is at constant indices,
     // or each the loop variable of its dimension of a 'foreach' over it. The body of a
-    // 'foreach' over one has no 'dist', 'unique', 'solve before' or function of bits, nor a
-    // soft constraint when a dimension of it descends, and reads its loop variables only
-    // through operators and leaf indices.
+    // 'foreach' over one has no 'dist', 'unique', 'solve before' or function of bits, and
+    // reads its loop variables only through operators and leaf indices.
     class FixedScan final {
         const std::set<const AstVar*>& m_cands;  // The candidates
         std::set<const AstVar*> m_outs;  // Those found not expressed
@@ -3874,14 +3946,10 @@ public:
             return refp && m_cands.count(refp->varp()) ? refp->varp() : nullptr;
         }
         void outAround() { m_outs.insert(m_arrays.begin(), m_arrays.end()); }
-        // At a soft constraint: the arrays around that dv-solve would not iterate in the
-        // order of the 'foreach' (IEEE 1800-2023 12.7.3)
+        // At a soft constraint: the arrays around, unless dv-solve gives each instance a
+        // priority of its own (soft-iter), in the order of the 'foreach' (fixedDescMask)
         void outSoftAround() {
-#ifdef DVS_HAS_SOFT_ITER
-            for (const AstVar* const varp : m_arrays) {
-                if (!ascendingDims(varp->dtypep())) m_outs.insert(varp);
-            }
-#else
+#ifndef DVS_HAS_SOFT_ITER
             outAround();
 #endif
         }
@@ -4122,8 +4190,7 @@ public:
                         continue;
                     }
                     // A soft constraint per element has a priority of its own: dv-solve
-                    // gives each instance one in iteration order (soft-iter), which is storage
-                    // order only where each dimension ascends
+                    // gives each instance one in iteration order (soft-iter)
                     if (cexprp->isSoft() || m_soft) outSoftAround();
                     expr(cexprp->exprp(), false);
                 } else if (AstConstraintIf* const ifp = VN_CAST(itemp, ConstraintIf)) {
@@ -4977,10 +5044,28 @@ const AstNodeDType* dvsNestedLeafDTypep(const AstNodeDType* dtypep, const DvsNes
     return elems.back()->skipRefToEnump();
 }
 
+bool dvsDescends(const AstUnpackArrayDType* dtypep) {
+    return dtypep->declRange().left() > dtypep->declRange().right();
+}
+
+uint64_t dvsNestedDescMask(const AstNodeDType* dtypep, const DvsNestVias& vias) {
+    uint64_t mask = 0;
+    const AstNodeDType* dimp = dtypep->skipRefp();
+    const std::vector<const AstNodeDType*> elems = dvsNestedElemDTypes(dtypep, vias);
+    for (size_t dim = 0; dim < elems.size(); ++dim) {
+        const AstUnpackArrayDType* const adtypep = VN_CAST(dimp, UnpackArrayDType);
+        if (adtypep && dvsDescends(adtypep)) mask |= uint64_t{1} << dim;
+        const AstMemberDType* const viap = dim < vias.size() ? vias[dim] : nullptr;
+        dimp = (viap ? viap->subDTypep() : elems[dim])->skipRefp();
+    }
+    return mask;
+}
+
 std::string dvsNestedUnsupported(const AstNodeDType* dtypep, bool rand, const DvsNestVias& vias) {
     // Each leaf's index in a fixed-size dimension is its storage index
     const AstNodeDType* dimp = dtypep->skipRefp();
     const std::vector<const AstNodeDType*> elems = dvsNestedElemDTypes(dtypep, vias);
+    if (elems.size() > 64) return "nested array of more than 64 dimensions";  // VlDvsNest
     for (size_t dim = 0; dim < elems.size(); ++dim) {
         const AstUnpackArrayDType* const adtypep = VN_CAST(dimp, UnpackArrayDType);
         if (adtypep && adtypep->declRange().lo() != 0) {

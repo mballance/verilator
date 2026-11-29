@@ -88,7 +88,7 @@ class Dyn;
   }
 endclass
 
-// Descending dimensions: unrolled, from the left index
+// Descending dimensions: from the left index (a vector unrolled)
 class Desc;
   rand bit [7:0] d[3:0];
   rand int xd;

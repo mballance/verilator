@@ -430,19 +430,42 @@ struct VlDvsVars<VlDvsOrdinals<T_Assoc>> final {
         *arrayr++ = VlDvsArray{&var.assoc, sizeof(IData), size, read, write};
     }
 };
+/// The leaves of a fixed-size unpacked array (of any dimensions) in the order of a 'foreach'
+/// over all its dimensions (IEEE 1800-2023 12.7.3): the leftmost dimension outermost, each
+/// from its left index, so a dimension whose bit in N_Desc is set (the outermost bit 0)
+/// descends: from the end of its storage
+template <typename T_Value, uint64_t N_Desc>
+struct VlDvsFixedOrder final {
+    template <typename T_Func>
+    static void each(T_Value& value, T_Func& func) {
+        func(value);
+    }
+};
+template <typename T_Elem, std::size_t N_Depth, uint64_t N_Desc>
+struct VlDvsFixedOrder<VlUnpacked<T_Elem, N_Depth>, N_Desc> final {
+    template <typename T_Func>
+    static void each(VlUnpacked<T_Elem, N_Depth>& value, T_Func& func) {
+        for (std::size_t i = 0; i < N_Depth; ++i) {
+            VlDvsFixedOrder<T_Elem, (N_Desc >> 1)>::each(value[(N_Desc & 1) ? N_Depth - 1 - i : i],
+                                                         func);
+        }
+    }
+};
 /// A fixed-size unpacked array (of any dimensions) of integral leaves as one problem array of
-/// its leaves, in storage order (VlDvsFlat): its size is not random, so it is written in place
-template <typename T_Value>
+/// its leaves, in the order of a 'foreach' over it (VlDvsFixedOrder, N_Desc its descending
+/// dimensions): its size is not random, so it is written in place
+template <typename T_Value, uint64_t N_Desc = 0>
 struct VlDvsFixed final {
     T_Value& value;
 };
-template <typename T_Value>
-VlDvsFixed<T_Value> vlDvsFixed(T_Value& value) {
+template <uint64_t N_Desc = 0, typename T_Value>
+VlDvsFixed<T_Value, N_Desc> vlDvsFixed(T_Value& value) {
     return {value};
 }
-template <typename T_Value>
-struct VlDvsVars<VlDvsFixed<T_Value>> final {
+template <typename T_Value, uint64_t N_Desc>
+struct VlDvsVars<VlDvsFixed<T_Value, N_Desc>> final {
     using Flat = VlDvsFlat<T_Value>;
+    using Order = VlDvsFixedOrder<T_Value, N_Desc>;
     using Leaf = typename Flat::Leaf;
     static constexpr std::size_t count = 0;
     static constexpr std::size_t arrays = 1;
@@ -455,23 +478,26 @@ struct VlDvsVars<VlDvsFixed<T_Value>> final {
         auto func = [&](Leaf& leaf) {
             if (i < n) static_cast<Leaf*>(datap)[i++] = leaf;
         };
-        Flat::each(*static_cast<const T_Value*>(valuep), func);
+        Order::each(*static_cast<T_Value*>(valuep), func);
     }
     static void write(void* valuep, const void* datap, std::size_t n) {
         std::size_t i = 0;
         auto func = [&](Leaf& leaf) {
             if (i < n) leaf = static_cast<const Leaf*>(datap)[i++];
         };
-        Flat::each(*static_cast<const T_Value*>(valuep), func);
+        Order::each(*static_cast<T_Value*>(valuep), func);
     }
-    static void addrs(VlDvsFixed<T_Value>& var, void**&, VlDvsArray*& arrayr, VlDvsSlot*&) {
+    static void addrs(VlDvsFixed<T_Value, N_Desc>& var, void**&, VlDvsArray*& arrayr,
+                      VlDvsSlot*&) {
         *arrayr++ = VlDvsArray{&var.value, sizeof(Leaf), size, read, write};
     }
 };
 /// A nested array (dynamic arrays, queues and fixed-size unpacked arrays of them): its leaves
-/// in row-major order. Its outer size may be solved before it is resized, so its first 'rows'
-/// rows are read: those past its size as a resize adds them.
-template <typename T_Value>
+/// in row-major order, in the order of a 'foreach' over all its dimensions (IEEE 1800-2023
+/// 12.7.3): a fixed-size dimension whose bit in N_Desc is set (the outermost bit 0) descends,
+/// so goes from the end of its storage; its rows too. Its outer size may be solved before it
+/// is resized, so its first 'rows' rows are read: those past its size as a resize adds them.
+template <typename T_Value, uint64_t N_Desc = 0>
 struct VlDvsNest final {
     using Leaf = T_Value;
     static std::size_t size(const T_Value&) { return 0; }
@@ -486,11 +512,12 @@ struct VlDvsNest final {
     static std::size_t rowSize(const T_Value&, std::size_t) { return 0; }
     static void resize(T_Value&, std::size_t) {}
 };
-/// A dimension of a nested array (VlDvsNest), its elements of traits T_Sub
-template <typename T_Value, typename T_Sub>
+/// A dimension of a nested array (VlDvsNest), its elements of traits T_Sub; if N_Desc, a
+/// fixed-size one that descends
+template <typename T_Value, typename T_Sub, bool N_Desc = false>
 struct VlDvsNestDim;
-template <typename T_Elem, std::size_t N_MaxSize, typename T_Sub>
-struct VlDvsNestDim<VlQueue<T_Elem, N_MaxSize>, T_Sub> {
+template <typename T_Elem, std::size_t N_MaxSize, typename T_Sub, bool N_Desc>
+struct VlDvsNestDim<VlQueue<T_Elem, N_MaxSize>, T_Sub, N_Desc> {
     using Value = VlQueue<T_Elem, N_MaxSize>;
     using Sub = T_Sub;
     using Leaf = typename Sub::Leaf;
@@ -532,11 +559,14 @@ struct VlDvsNestDim<VlQueue<T_Elem, N_MaxSize>, T_Sub> {
     }
     static void resize(Value& value, std::size_t rows) { value.resize(rows); }
 };
-template <typename T_Elem, std::size_t N_Depth, typename T_Sub>
-struct VlDvsNestDim<VlUnpacked<T_Elem, N_Depth>, T_Sub> {
+template <typename T_Elem, std::size_t N_Depth, typename T_Sub, bool N_Desc>
+struct VlDvsNestDim<VlUnpacked<T_Elem, N_Depth>, T_Sub, N_Desc> {
     using Value = VlUnpacked<T_Elem, N_Depth>;
     using Sub = T_Sub;
     using Leaf = typename Sub::Leaf;
+    // The storage index of row i, in the order of a 'foreach' (VlDvsNest), its index (the
+    // indices start at 0, dvsNestedUnsupported)
+    static std::size_t at(std::size_t i) { return N_Desc ? N_Depth - 1 - i : i; }
     static std::size_t size(const Value&) { return N_Depth; }
     static std::size_t count(const Value& value) { return count(value, N_Depth); }
     static std::size_t count(const Value& value, std::size_t) {
@@ -546,29 +576,31 @@ struct VlDvsNestDim<VlUnpacked<T_Elem, N_Depth>, T_Sub> {
     }
     template <typename T_Func>
     static void each(Value& value, T_Func& func) {
-        for (std::size_t i = 0; i < N_Depth; ++i) Sub::each(value[i], func);
+        for (std::size_t i = 0; i < N_Depth; ++i) Sub::each(value[at(i)], func);
     }
     template <typename T_Func>
     static void indices(const Value& value, std::size_t, std::size_t dim, T_Func& func) {
         for (std::size_t i = 0; i < N_Depth; ++i) {
+            const T_Elem& elem = value[at(i)];
             if (dim) {
-                Sub::indices(value[i], Sub::size(value[i]), dim - 1, func);
+                Sub::indices(elem, Sub::size(elem), dim - 1, func);
                 continue;
             }
-            for (std::size_t n = Sub::count(value[i]); n; --n) func(static_cast<IData>(i));
+            for (std::size_t n = Sub::count(elem); n; --n) func(static_cast<IData>(at(i)));
         }
     }
     static std::size_t rowSize(const Value& value, std::size_t i) {
-        return i < N_Depth ? Sub::size(value[i]) : 0;
+        return i < N_Depth ? Sub::size(value[at(i)]) : 0;
     }
     static void resize(Value&, std::size_t) {}
 };
-template <typename T_Elem, std::size_t N_MaxSize>
-struct VlDvsNest<VlQueue<T_Elem, N_MaxSize>> final
-    : VlDvsNestDim<VlQueue<T_Elem, N_MaxSize>, VlDvsNest<T_Elem>> {};
-template <typename T_Elem, std::size_t N_Depth>
-struct VlDvsNest<VlUnpacked<T_Elem, N_Depth>> final
-    : VlDvsNestDim<VlUnpacked<T_Elem, N_Depth>, VlDvsNest<T_Elem>> {};
+template <typename T_Elem, std::size_t N_MaxSize, uint64_t N_Desc>
+struct VlDvsNest<VlQueue<T_Elem, N_MaxSize>, N_Desc> final
+    : VlDvsNestDim<VlQueue<T_Elem, N_MaxSize>, VlDvsNest<T_Elem, (N_Desc >> 1)>> {};
+template <typename T_Elem, std::size_t N_Depth, uint64_t N_Desc>
+struct VlDvsNest<VlUnpacked<T_Elem, N_Depth>, N_Desc> final
+    : VlDvsNestDim<VlUnpacked<T_Elem, N_Depth>, VlDvsNest<T_Elem, (N_Desc >> 1)>,
+                   (N_Desc & 1) != 0> {};
 /// The elements of a dimension of a nested array reached through a member of unpacked structs
 /// ('q[i].m[j]'): the member, through 'get' (Elem& -> member&, a static copy, VlDvsNestVia),
 /// of traits T_Sub
@@ -611,47 +643,50 @@ struct VlDvsNestElem<VlUnpacked<T_Elem, N_Depth>> final {
     using type = T_Elem;
 };
 /// The traits of a nested array of T_Value whose dimensions are reached through members of
-/// unpacked structs: per dimension, the member of its elements that is the next, or VlDvsNoVia
-template <typename T_Value, typename... T_Vias>
+/// unpacked structs: per dimension, the member of its elements that is the next, or VlDvsNoVia;
+/// N_Desc its descending dimensions (VlDvsNest)
+template <typename T_Value, uint64_t N_Desc, typename... T_Vias>
 struct VlDvsNestPath;
-template <typename T_Elem, typename T_Via, typename... T_Rest>
+template <typename T_Elem, uint64_t N_Desc, typename T_Via, typename... T_Rest>
 struct VlDvsNestStep final {
     using Member =
         typename std::decay<decltype(std::declval<T_Via&>()(std::declval<T_Elem&>()))>::type;
-    using Next = VlDvsNestPath<Member, T_Rest...>;
+    using Next = VlDvsNestPath<Member, N_Desc, T_Rest...>;
     using Traits = VlDvsNestMember<T_Elem, T_Via, typename Next::Traits>;
     static void init(const T_Via& via, const T_Rest&... rest) {
         Traits::get(&via);
         Next::init(rest...);
     }
 };
-template <typename T_Elem, typename... T_Rest>
-struct VlDvsNestStep<T_Elem, VlDvsNoVia, T_Rest...> final {
-    using Next = VlDvsNestPath<T_Elem, T_Rest...>;
+template <typename T_Elem, uint64_t N_Desc, typename... T_Rest>
+struct VlDvsNestStep<T_Elem, N_Desc, VlDvsNoVia, T_Rest...> final {
+    using Next = VlDvsNestPath<T_Elem, N_Desc, T_Rest...>;
     using Traits = typename Next::Traits;
     static void init(const VlDvsNoVia&, const T_Rest&... rest) { Next::init(rest...); }
 };
-template <typename T_Value>
-struct VlDvsNestPath<T_Value> final {
-    using Traits = VlDvsNest<T_Value>;
+template <typename T_Value, uint64_t N_Desc>
+struct VlDvsNestPath<T_Value, N_Desc> final {
+    using Traits = VlDvsNest<T_Value, N_Desc>;
     static void init() {}
 };
-template <typename T_Value, typename T_Via, typename... T_Rest>
-struct VlDvsNestPath<T_Value, T_Via, T_Rest...> final {
-    using Step = VlDvsNestStep<typename VlDvsNestElem<T_Value>::type, T_Via, T_Rest...>;
-    using Traits = VlDvsNestDim<T_Value, typename Step::Traits>;
+template <typename T_Value, uint64_t N_Desc, typename T_Via, typename... T_Rest>
+struct VlDvsNestPath<T_Value, N_Desc, T_Via, T_Rest...> final {
+    using Step
+        = VlDvsNestStep<typename VlDvsNestElem<T_Value>::type, (N_Desc >> 1), T_Via, T_Rest...>;
+    using Traits = VlDvsNestDim<T_Value, typename Step::Traits, (N_Desc & 1) != 0>;
     static void init(const T_Via& via, const T_Rest&... rest) { Step::init(via, rest...); }
 };
-/// A nested array reached through members of unpacked structs, of traits T_Traits: passed to
-/// vlDvsNested, vlDvsNestIndex, vlDvsNestRows and vlDvsNestOuter in place of the array
+/// A nested array reached through members of unpacked structs, or with a descending dimension
+/// (N_Desc, VlDvsNest), of traits T_Traits: passed to vlDvsNested, vlDvsNestIndex,
+/// vlDvsNestRows and vlDvsNestOuter in place of the array
 template <typename T_Value, typename T_Traits>
 struct VlDvsNestVia final {
     T_Value& value;
 };
-template <typename T_Value, typename... T_Vias>
-VlDvsNestVia<T_Value, typename VlDvsNestPath<T_Value, T_Vias...>::Traits>
+template <uint64_t N_Desc = 0, typename T_Value, typename... T_Vias>
+VlDvsNestVia<T_Value, typename VlDvsNestPath<T_Value, N_Desc, T_Vias...>::Traits>
 vlDvsNestVia(T_Value& value, const T_Vias&... vias) {
-    VlDvsNestPath<T_Value, T_Vias...>::init(vias...);
+    VlDvsNestPath<T_Value, N_Desc, T_Vias...>::init(vias...);
     return {value};
 }
 /// The leaves of a nested array (VlDvsNest), read and written through 'get' (Leaf& -> leaf or

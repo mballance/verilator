@@ -22,7 +22,9 @@ test.execute()
 cpps = test.glob_some(test.obj_dir + "/*.cpp")
 for name in ['up', 'n', 'dn', 'r', 'g', 'h', 'v', 'x', 'y', 's', 'u', 'e']:
     test.file_grep_any(cpps, r'\(array ' + name + r' [us]\d+\)')
-    test.file_grep_any(cpps, r'vlDvsFixed\(this->__PVT__' + name + r'\)')
+    test.file_grep_any(cpps, r'vlDvsFixed(<\d+ULL>)?\(this->__PVT__' + name + r'\)')
+# A descending dimension: its leaves from the end of its storage
+test.file_grep_any(cpps, r'vlDvsFixed<1ULL>\(this->__PVT__r\)')
 test.file_grep_any(cpps, r'\(foreach x 0\\n')
 test.file_grep_any(cpps, r'\(foreach y 1\\n')
 test.file_grep_any(cpps, r'\(unique \(elems u\)\)')

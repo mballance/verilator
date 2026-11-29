@@ -15,7 +15,8 @@
 class Unroll;
   rand bit [1:0] w[6];  // A 'dist' of several weights in the body
   rand bit [7:0] fa[6];  // Reads w at its loop variable, so unrolled with it
-  rand bit [7:0] f[2:0];  // Soft constraints over a descending range: from the left index
+  rand bit [7:0] f[2:0];  // A 'dist' and soft constraints over a descending range
+  rand int xf;
   rand bit [3:0] col[2][3];  // A dimension not iterated
   rand bit [3:0] p[3];  // 'unique' of elements
   rand bit [3:0] m[2][2];  // A random row
@@ -24,10 +25,13 @@ class Unroll;
   rand bit [7:0] y;
   constraint c_w {foreach (w[i]) w[i] dist {0 := 1, 3 := 3};}
   constraint c_fa {foreach (fa[i]) fa[i] == 8'(w[i]) + 8'(i);}
-  // verilator lint_off NONSTD
-  constraint c_f {soft foreach (f[i]) f[i] == 7;}
-  // verilator lint_on NONSTD
-  constraint c_f1 {f[1] == 9;}
+  // Unrolled from the left index: i == 0 last, so the most important
+  constraint c_f {
+    foreach (f[i]) {
+      f[i] dist {7 := 1, 9 := 1};
+      soft xf == i;
+    }
+  }
   constraint c_col {foreach (col[, j]) col[1][j] == j;}
   constraint c_p {
     unique {p[0], p[1], p[2]};
@@ -55,7 +59,8 @@ module t;
         `check(o.fa[i] == o.w[i] + i);
         ++wCount[o.w[i]];
       end
-      `check(o.f[0] == 7 && o.f[1] == 9 && o.f[2] == 7);
+      for (int i = 0; i < 3; ++i) `check(o.f[i] inside {7, 9});
+      `check(o.xf == 0);
       for (int j = 0; j < 3; ++j) `check(o.col[1][j] == j);
       `check(o.p[0] != o.p[1] && o.p[0] != o.p[2] && o.p[1] != o.p[2]);
       `check(o.r == 1);
