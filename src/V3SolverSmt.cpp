@@ -205,6 +205,7 @@ class ConstraintExprVisitor final : public VNVisitor {
                         // indices of complex expression in constraint" error
 
         std::string m_smtName;  // string name for shouldWriteVar checking
+        AstNodeExpr* m_inBoundsp = nullptr;  // Indexes on the path are in range, if checked
 
     public:
         void addVarNamePart(AstSFormatF* const nodep, std::string&& name) {
@@ -235,6 +236,17 @@ class ConstraintExprVisitor final : public VNVisitor {
         }
 
         AstMemberRef* accessTree() { return m_topNestedArrayMemberRefp; }
+        // An index on the path, known when the constraint is built, must be in range for
+        // the element to exist (IEEE 1800-2023 7.4.5)
+        void addInBounds(AstNodeExpr* condp) {
+            m_inBoundsp
+                = m_inBoundsp ? new AstLogAnd{condp->fileline(), m_inBoundsp, condp} : condp;
+        }
+        // Registration of the element guarded by the in-range check, if any
+        AstNodeStmt* guardStmt(AstNodeStmt* stmtp) const {
+            if (!m_inBoundsp) return stmtp;
+            return new AstIf{stmtp->fileline(), m_inBoundsp->cloneTreePure(false), stmtp};
+        }
         const std::string& smtName() { return m_smtName; }
 
         AstStmtExpr* makeWriteVarStmt(AstVar* varp, AstVar* genp) {
@@ -271,6 +283,7 @@ class ConstraintExprVisitor final : public VNVisitor {
             : m_topNestedArrayMemberRefp{topMemberRefp}
             , m_firstExpressionInsideIndexPointerp{pointerToFirstExprp} {}
         ~NestedAccessPath() {
+            if (m_inBoundsp) VL_DO_CLEAR(m_inBoundsp->deleteTree(), m_inBoundsp = nullptr);
             if (m_nestedNameFormatp) {
                 VL_DO_CLEAR(m_nestedNameFormatTopp->deleteTree(),
                             m_nestedNameFormatTopp = nullptr);
@@ -526,6 +539,17 @@ class ConstraintExprVisitor final : public VNVisitor {
         }
         return exprp;
     }
+    // True if exprp has an SMT bit-vector sort, which an in-range condition can make 0
+    static bool isBitVectorOperand(const AstNodeExpr* exprp) {
+        const AstNodeDType* const dtp = exprp->dtypep() ? exprp->dtypep()->skipRefp() : nullptr;
+        if (!dtp) return true;
+        if (const AstNodeUOrStructDType* const sdtp = VN_CAST(dtp, NodeUOrStructDType)) {
+            return sdtp->packed();
+        }
+        return !VN_IS(dtp, UnpackArrayDType) && !VN_IS(dtp, DynArrayDType)
+               && !VN_IS(dtp, QueueDType) && !VN_IS(dtp, AssocArrayDType)
+               && !VN_IS(dtp, WildcardArrayDType) && !VN_IS(dtp, ClassRefDType);
+    }
     AstSFormatF* editSMT(AstNodeExpr* nodep, AstNodeExpr* lhsp = nullptr,
                          AstNodeExpr* rhsp = nullptr, AstNodeExpr* thsp = nullptr) {
         // Replace incomputable (result-dependent) expression with SMT expression
@@ -541,6 +565,11 @@ class ConstraintExprVisitor final : public VNVisitor {
         AstNodeExpr* lhsCondp = nullptr;
         AstNodeExpr* rhsCondp = nullptr;
         AstNodeExpr* thsCondp = nullptr;
+        // An operand that is not a bit-vector (an array, or an element that is named, not
+        // read) can't read 0 itself: its in-range condition goes to the enclosing read
+        const bool lhsPass = lhsp && !isBitVectorOperand(lhsp);
+        const bool rhsPass = rhsp && !isBitVectorOperand(rhsp);
+        const bool thsPass = thsp && !isBitVectorOperand(thsp);
 
         if (lhsp) {
             VL_RESTORER(m_conditionp);
@@ -563,6 +592,9 @@ class ConstraintExprVisitor final : public VNVisitor {
                          NodeExpr);
             thsCondp = m_conditionp;
         }
+        if (lhsPass) addCondition(std::exchange(lhsCondp, nullptr));
+        if (rhsPass) addCondition(std::exchange(rhsCondp, nullptr));
+        if (thsPass) addCondition(std::exchange(thsCondp, nullptr));
 
         AstNodeExpr* argsp = nullptr;
         for (string::iterator pos = smtExpr.begin(); pos != smtExpr.end(); ++pos) {
@@ -804,7 +836,9 @@ class ConstraintExprVisitor final : public VNVisitor {
     // Place a solver-registration statement: into the enclosing foreach body when it
     // references an enclosing foreach index (so it is not hoisted out of the index's
     // scope), otherwise into the init block.
-    void addRegistrationStmt(AstNodeStmt* const stmtp, AstBegin* const initp) {
+    void addRegistrationStmt(AstNodeStmt* stmtp, AstBegin* const initp) {
+        // An element on a nested access path is registered only if it exists
+        if (m_nestedAccessp) stmtp = m_nestedAccessp->guardStmt(stmtp);
         if (m_foreachBodyp && referencesForeachIdx(stmtp)) {
             // Appending to the body mid-iteration is safe: visit(AstNodeStmt) is a
             // no-op so the appended node is not re-processed, and prependDistPreamble()
@@ -1984,15 +2018,16 @@ class ConstraintExprVisitor final : public VNVisitor {
     // runtime registers it, whatever the width of the index (IEEE 1800-2023 7.4.5 keeps it at
     // up to 32 bits): "%0x" for a class handle (createWriteVarForClassFields), else
     // 1 << clog2(clog2(N) + 1) bits for N elements (record_struct_arr in verilated_random.h).
-    // arrDtp is null for an index the solver chooses, and in a nested access path, which
-    // registers the name itself with "%x" of the same index (NestedAccessPath).
+    // arrDtp is null for an index the solver chooses. A nested access path registers the
+    // name itself with "%0x" of the same index (NestedAccessPath), whatever its width.
     void renameArrayExpr(AstSFormatF* const newp,
-                         const AstUnpackArrayDType* const arrDtp = nullptr) const {
+                         const AstUnpackArrayDType* const arrDtp = nullptr,
+                         bool nestedAccess = false) const {
         if (!m_structSel) return;
         newp->name("%s.%s");
         AstNode* const idxFmtp = newp->exprsp()->nextp();
-        idxFmtp->name("%x");
-        if (!arrDtp) return;
+        idxFmtp->name(nestedAccess ? "%0x" : "%x");
+        if (!arrDtp || nestedAccess) return;
         AstSFormatF* const sformatp = VN_CAST(idxFmtp, SFormatF);
         if (!sformatp || !sformatp->exprsp() || sformatp->exprsp()->nextp()) return;
         if (VN_IS(arrDtp->subDTypep()->skipRefp(), ClassRefDType)) {
@@ -2029,7 +2064,7 @@ class ConstraintExprVisitor final : public VNVisitor {
             AstNodeExpr* const bitp = nodep->bitp()->cloneTreePure(false);
             AstNodeExpr* const bitFormatp
                 = indexIsRand ? new AstSFormatF{bitp->fileline(), bitp->name(), false, nullptr}
-                              : new AstSFormatF{bitp->fileline(), "%x", false, bitp};
+                              : new AstSFormatF{bitp->fileline(), "%0x", false, bitp};
             AstSFormatF* const herep
                 = new AstSFormatF{nodep->fileline(), "%s.%s", false, bitFormatp};
             if (AstSel* const selp = VN_CAST(bitp, Sel)) {
@@ -2083,17 +2118,21 @@ class ConstraintExprVisitor final : public VNVisitor {
             // The index is known when the constraint is built, so check it then. Inside a
             // struct or class member select this element is named, not read; the condition
             // reaches the member's read, which then gives 0 out of range, and the element
-            // name is not used.
-            const bool memberBoundCheck = fixedDtp && m_structSel && !nestedAccess;
+            // name is not used. On a nested access path the element is also registered only
+            // if it exists.
+            const bool memberBoundCheck = fixedDtp && (m_structSel || nestedAccess);
             AstNodeExpr* const boundCondp
                 = (boundCheck || memberBoundCheck)
                       ? newInBoundsCondp(nodep->bitp(), nullptr, elements)
                       : nullptr;
+            if (boundCondp && nestedAccess) {
+                m_nestedAccessp->addInBounds(boundCondp->cloneTreePure(false));
+            }
             AstNodeExpr* const indexp
                 = new AstSFormatF{fl, "#x%8x", false, nodep->bitp()->unlinkFrBack(&handle)};
             handle.relink(indexp);
             AstSFormatF* const newp = editSMT(nodep, nodep->fromp(), indexp);
-            if (newp) renameArrayExpr(newp, nestedAccess ? nullptr : fixedDtp);
+            if (newp) renameArrayExpr(newp, fixedDtp, nestedAccess);
             if (!newp || !hoistRandModeOverSelectAndMember(newp, origp)) {
                 VL_DO_DANGLING(origp->deleteTree(), origp);
             }
