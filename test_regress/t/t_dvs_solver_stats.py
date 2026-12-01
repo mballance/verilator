@@ -23,8 +23,9 @@ test.execute(all_run_flags=[
 ])
 
 test.file_grep(stats_file, r'^# Verilator solver statistics: Verilator \S+.*, seed 5$')
-test.file_grep(stats_file, r'^# +site +solver +calls +ok +unsat +fail +total_ms +max_ms +objs +vars'
-               r' +arrays +cons +bytes$')
+test.file_grep(
+    stats_file, r'^# +site +solver +calls +ok +unsat +fail +total_ms +max_ms +objs +vars'
+    r' +arrays +cons +bytes$')
 
 
 def check_row(line, calls, ok, unsat, fail, objs, nvars, arrays, cons):

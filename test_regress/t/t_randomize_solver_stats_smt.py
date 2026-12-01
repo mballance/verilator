@@ -26,8 +26,9 @@ test.execute(all_run_flags=[
 ])
 
 test.file_grep(stats_file, r'^# Verilator solver statistics: Verilator \S+.*, seed 5$')
-test.file_grep(stats_file, r'^# +site +solver +calls +ok +unsat +fail +total_ms +max_ms +objs +vars'
-               r' +arrays +cons +bytes$')
+test.file_grep(
+    stats_file, r'^# +site +solver +calls +ok +unsat +fail +total_ms +max_ms +objs +vars'
+    r' +arrays +cons +bytes$')
 # An SMT row is keyed by the first constraint of the problem: the class and the inline
 # sites of Item share c_ab's; Holder's starts with the clone of Leaf's c_a
 # calls ok unsat fail, then total_ms max_ms, then objs vars arrays cons bytes
