@@ -376,8 +376,10 @@ public:
                                     " randomize() call at "
                                     + problem.m_site
                                     + ": an array size over 65535, arrays too large to"
-                                      " solve together, more than 4096 objects, or more"
-                                      " than 65535 stages of 'solve before'";
+                                      " solve together, more than 4096 objects, more"
+                                      " than 65535 stages of 'solve before', or a search"
+                                      " past dv-solve's memory cap (e.g. a[i] > a[i-1]"
+                                      " over about 8000 elements)";
             VL_WARN_MT("", 0, "", msg.c_str());
             return false;
         }
