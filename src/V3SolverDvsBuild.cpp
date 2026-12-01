@@ -1890,10 +1890,17 @@ class DvsProblemBuilder final {
         AstVar* const varp = selp ? selp->varp() : VN_AS(nodep, VarRef)->varp();
         std::vector<uint32_t> path;
         if (!slotPath(selp ? selp->fromp() : nullptr, path)) return -1;
+        const std::map<const AstVar*, uint32_t>& exports
+            = layout(selp ? dvsHandleClassp(selp->fromp()->dtypep()) : m_site.classp);
+        const auto exportIt = exports.find(varp);
+        if (exportIt == exports.end()) {
+            // Not exported by the object's part: a static rand member reached through a handle
+            unsupported(nodep, "static rand member of another object");
+            return -1;
+        }
         const auto pair = m_importIds.emplace(std::make_pair(path, varp), m_varInfos.size());
         if (!pair.second) return pair.first->second;
-        const uint32_t exportIndex
-            = layout(selp ? dvsHandleClassp(selp->fromp()->dtypep()) : m_site.classp).at(varp);
+        const uint32_t exportIndex = exportIt->second;
         const AstNodeDType* elemDTypep = varp->dtypep()->skipRefToEnump();
         while (const AstUnpackArrayDType* const adtypep = VN_CAST(elemDTypep, UnpackArrayDType)) {
             elemDTypep = adtypep->subDTypep()->skipRefToEnump();
@@ -4589,7 +4596,7 @@ public:
                     lit += c;
                 } else if (c < 0x20 || c >= 0x7f) {
                     char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\%03o", c);
+                    VL_SNPRINTF(buf, sizeof(buf), "\\%03o", c);
                     lit += buf;
                 } else {
                     lit += c;
