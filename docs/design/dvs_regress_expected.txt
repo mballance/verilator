@@ -10,6 +10,7 @@ t_constraint                                     pass
 t_constraint_arr_with_arrsize_unsup              n/a          # golden is the SMT back-end's refusal of a size constraint in 'with' on another object's array; dv-solve reads 'i.s[0].arr' (handle not rand) as a state value and accepts it
 t_constraint_array_index                         pass
 t_constraint_array_index_simple                  pass
+t_constraint_array_index_var                     pass
 t_constraint_array_limit                         n/a          # golden is the SMT back-end's --constraint-array-limit CONSTRAINTIGN warning; dv-solve has no such limit
 t_constraint_array_reduction_inherit             pass
 t_constraint_array_sum_with                      pass
@@ -27,6 +28,7 @@ t_constraint_disable_soft_bad                    pass
 t_constraint_dist                                pass
 t_constraint_dist_bad                            pass
 t_constraint_dist_call_owner                     unsupported  # Unsupported: 'dist' of an expression with --solver-dvs
+t_constraint_dist_cond_mode                      pass
 t_constraint_dist_foreach_if                     unsupported  # Unsupported: operator DIST on random variables with --solver-dvs
 t_constraint_dist_if_foreach                     unsupported  # Unsupported: 'dist' under a condition that depends on a random variable with --solver-dvs
 t_constraint_dist_nonconst                       unsupported  # Unsupported: 'dist' with a value or weight that depends on a random variable with --solver-dvs
@@ -36,6 +38,8 @@ t_constraint_dist_randmode_frozen                unsupported  # Unsupported: 'di
 t_constraint_dist_randmode_unsup                 unsupported  # Unsupported: 'dist' of an expression with --solver-dvs
 t_constraint_dist_range                          pass
 t_constraint_dist_weight                         pass
+t_constraint_dist_weights                        pass
+t_constraint_dyn_array_queue                     pass
 t_constraint_dyn_array_reduction                 pass
 t_constraint_dyn_queue_basic                     pass
 t_constraint_dyn_size_class                      pass
@@ -45,7 +49,9 @@ t_constraint_dynarray_struct                     unsupported  # Unsupported: dyn
 t_constraint_enum_lambda_arg                     pass
 t_constraint_extern                              pass
 t_constraint_extern_bad                          pass
+t_constraint_find_size                           pass
 t_constraint_foreach                             pass
+t_constraint_foreach_arrays                      pass
 t_constraint_foreach_classref                    pass
 t_constraint_func_call                           unsupported  # Unsupported: operator FUNCREF 'get_min_value' on random variables with --solver-dvs
 t_constraint_func_call_root_varref               unsupported  # Unsupported: operator FUNCREF 'F' on random variables with --solver-dvs
@@ -74,14 +80,18 @@ t_constraint_json_only                           unsupported  # Unsupported: 'di
 t_constraint_method_bad                          pass
 t_constraint_mode                                pass
 t_constraint_mode_bad                            pass
+t_constraint_mode_blocks                         pass
 t_constraint_mode_ctor                           pass
 t_constraint_mode_static                         pass
 t_constraint_nested_class                        pass
+t_constraint_nested_dyn_array                    pass
+t_constraint_nested_member                       pass
 t_constraint_non_base2_pow_unsup                 unsupported  # Unsupported: operator POWSU on random variables with --solver-dvs
 t_constraint_non_const_exp_pow_unsup             unsupported  # Unsupported: operator POWSS on random variables with --solver-dvs
 t_constraint_nosolver_bad                        n/a          # tests the SMT solver process (VERILATOR_SOLVER); dv-solve needs none
 t_constraint_one_term                            n/a          # greps the SMT back-end's solver log for the identity operand of a one-term operator
 t_constraint_operators                           unsupported  # Unsupported: operator POW on random variables with --solver-dvs
+t_constraint_ops                                 pass
 t_constraint_pure                                pass
 t_constraint_pure_missing_bad                    pass
 t_constraint_pure_nonabs_bad                     pass
@@ -101,6 +111,8 @@ t_constraint_red_arr_unsup                       unsupported  # Unsupported: ran
 t_constraint_redops                              unsupported  # Unsupported: operator REDXOR on random variables with --solver-dvs
 t_constraint_shift_width                         unsupported  # Unsupported: random variable wider than 64 bits with --solver-dvs
 t_constraint_size_with_cls_arr                   pass
+t_constraint_soft_many                           pass
+t_constraint_soft_priority                       pass
 t_constraint_soft_randc_bad                      pass
 t_constraint_solve_before                        pass
 t_constraint_solve_before_array                  fail         # Exec of obj_vlt/t_constraint_solve_before_array/Vt_constraint_solve_before_array failed: %Warning: dv-solve could not solve the constraints of the randomize() call at t/t_constraint_solve_before_array.v:32
@@ -110,11 +122,14 @@ t_constraint_solver_log                          pass
 t_constraint_state                               pass
 t_constraint_struct                              unsupported  # Unsupported: member of a struct other than a rand member of an element of a random dynamic array or queue, or an integral one of a dynamic array or queue that is not random with --solver-dvs
 t_constraint_struct_complex                      pass
+t_constraint_struct_member_array                 pass
 t_constraint_struct_unref                        pass
+t_constraint_struct_wide                         pass
 t_constraint_sysfunc                             unsupported  # Unsupported: operator ONEHOT on random variables with --solver-dvs
 t_constraint_unique_cond                         unsupported  # Unsupported: 'unique' in a conditional constraint or a block with constraint_mode() with --solver-dvs
 t_constraint_unique_dyn                          pass
 t_constraint_unique_mode                         unsupported  # Unsupported: 'unique' in a conditional constraint or a block with constraint_mode() with --solver-dvs
+t_constraint_unique_solve_before                 pass
 t_constraint_unique_unsup                        unsupported  # Unsupported: 'unique' in a conditional constraint or a block with constraint_mode() with --solver-dvs
 t_constraint_unpacked_array                      pass
 t_constraint_unq_arr                             pass
@@ -135,35 +150,16 @@ t_cover_expr_trace                               pass
 t_cover_line_expr_cc                             golden       # golden assumes randomize() fails (no SMT solver reachable in the test); dv-solve solves it
 t_debug_emitv                                    pass
 t_debug_emitv_addrids                            pass
-t_dvs_array                                      pass
 t_dvs_class_basic                                pass
 t_dvs_cmake                                      pass
-t_dvs_dist                                       pass
-t_dvs_dist_cond                                  pass
-t_dvs_dyn                                        pass
-t_dvs_enum                                       pass
-t_dvs_find_size                                  pass
 t_dvs_find_size_unsup                            pass
-t_dvs_foreach                                    pass
 t_dvs_global                                     pass
-t_dvs_mode                                       pass
-t_dvs_nested_array                               pass
 t_dvs_nested_array_size                          pass
 t_dvs_nested_array_unsup                         pass
-t_dvs_nested_member                              pass
-t_dvs_null                                       pass
-t_dvs_ops                                        pass
 t_dvs_randmode                                   pass
-t_dvs_soft                                       pass
-t_dvs_soft_many                                  pass
 t_dvs_solve_before_elem                          pass
-t_dvs_std                                        pass
-t_dvs_struct                                     pass
-t_dvs_struct_member_array                        pass
 t_dvs_struct_member_array_unsup                  pass
-t_dvs_unique                                     pass
 t_dvs_unsup                                      pass
-t_dvs_with                                       pass
 t_enum_param_xref_with                           pass
 t_increment_bad                                  pass
 t_infinite_recursion                             unsupported  # Unsupported: constraints without variables with --solver-dvs
@@ -201,6 +197,7 @@ t_randomize_derived_this                         pass
 t_randomize_dist_conditional                     unsupported  # Unsupported: 'dist' under a condition that depends on a random variable with --solver-dvs
 t_randomize_dist_foreach                         unsupported  # Unsupported: 'dist' with a value or weight that depends on a random variable with --solver-dvs
 t_randomize_dist_implication                     unsupported  # Unsupported: 'dist' under a condition that depends on a random variable with --solver-dvs
+t_randomize_enum_values                          pass
 t_randomize_from_randomized_class                pass
 t_randomize_inline_funclocal                     pass
 t_randomize_inline_var_ctl                       pass
@@ -226,6 +223,7 @@ t_randomize_module_var                           pass
 t_randomize_nested_dynamic_array                 pass
 t_randomize_nested_unsup                         pass
 t_randomize_null                                 unsupported  # Unsupported: random variable wider than 64 bits with --solver-dvs
+t_randomize_null_check                           pass
 t_randomize_null_object                          pass
 t_randomize_null_unsup                           pass
 t_randomize_param_target                         pass
@@ -265,6 +263,7 @@ t_randomize_std_array_index                      unsupported  # Unsupported: unp
 t_randomize_std_inside_queue                     pass
 t_randomize_std_param_extends                    pass
 t_randomize_std_static                           pass
+t_randomize_std_with                             pass
 t_randomize_struct_sel                           pass
 t_randomize_subobj_enum                          pass
 t_randomize_this                                 pass
@@ -285,6 +284,7 @@ t_randomize_with_dyn_arr_multi_dyn_unsup         n/a          # golden is the SM
 t_randomize_with_dyn_arr_unsup                   n/a          # golden is the SMT back-end's refusal of a random index into a non-random array; dv-solve accepts it
 t_randomize_with_enum                            pass
 t_randomize_with_idlist_bad                      pass
+t_randomize_with_inline                          pass
 t_randomize_with_item_name                       pass
 t_randomize_with_item_name_types                 pass
 t_randomize_with_size                            unsupported  # Unsupported: rand_mode() or randomize() arguments for a constrained static variable, dynamic array or queue with --solver-dvs

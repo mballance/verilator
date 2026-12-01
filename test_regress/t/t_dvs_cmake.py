@@ -10,7 +10,7 @@
 import vltest_bootstrap
 
 test.scenarios('vlt')
-test.top_filename = "t/t_dvs_soft.v"
+test.top_filename = "t/t_constraint_soft_priority.v"
 
 if not test.have_dv_solve:
     test.skip("Verilator not configured with dv-solve")

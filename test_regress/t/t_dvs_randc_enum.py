@@ -14,6 +14,8 @@ test.top_filename = 't/t_randc_enum_constraint.v'
 
 if not test.have_dv_solve:
     test.skip("Verilator not configured with dv-solve")
+if test.have_dv_solve_default:
+    test.skip("dv-solve is the default solver, so t_randc_enum_constraint runs on it")
 
 test.compile(verilator_flags2=['--binary', '--solver-dvs'])
 

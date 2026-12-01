@@ -14,6 +14,8 @@ test.top_filename = 't/t_randomize_prepost_nested.v'
 
 if not test.have_dv_solve:
     test.skip("Verilator not configured with dv-solve")
+if test.have_dv_solve_default:
+    test.skip("dv-solve is the default solver, so t_randomize_prepost_nested runs on it")
 
 # Cycles of rand class handles make __Vdvs_part recursive
 test.compile(verilator_flags2=['--binary', '--solver-dvs'])
