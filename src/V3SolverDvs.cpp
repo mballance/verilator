@@ -492,6 +492,23 @@ private:
         });
         return !slots;
     }
+    // Whether the problem of an inline site on an object of derivedp, a class extending
+    // another, is that of the class it extends: it declares no constraint block and no random
+    // variable, and has the same rand_mode() and constraint_mode() arrays
+    bool sameSiteAsBase(AstClass* derivedp) const {
+        AstClass* const basep = derivedp->extendsp()->classp();
+        for (const AstNode* itemp = derivedp->membersp(); itemp; itemp = itemp->nextp()) {
+            if (VN_IS(itemp, Constraint)) return false;
+            const AstVar* const varp = VN_CAST(itemp, Var);
+            if (varp && (varp->rand().isRandomizable() || varp->isRandC())) return false;
+        }
+        return RandModeVars::randModeVarp(derivedp) == RandModeVars::randModeVarp(basep)
+               && RandModeVars::constraintModeVarp(derivedp)
+                      == RandModeVars::constraintModeVarp(basep)
+               && m_modeVars.staticRandModeVarp(derivedp) == m_modeVars.staticRandModeVarp(basep)
+               && m_modeVars.staticConstraintModeVarp(derivedp)
+                      == m_modeVars.staticConstraintModeVarp(basep);
+    }
     // Solver result of an inline site on an object of classp, a class that a class with
     // constraints extends, adding its statements to funcp: a call of a virtual method of
     // the object, which classp and each class extending it define, solving the constraint
@@ -514,6 +531,8 @@ private:
         AstFunc* basep = nullptr;
         bool supported = true;
         for (AstClass* const ownerp : classps) {
+            // A class whose problem is that of the class it extends inherits its method
+            if (ownerp != classp && sameSiteAsBase(ownerp)) continue;
             AstFunc* const methodp = new AstFunc{flp, name, funcp->fvarp()->dtypep()};
             methodp->fileline()->warnOff(V3ErrorCode::NORETURN, true);
             methodp->classMethod(true);
@@ -529,7 +548,18 @@ private:
             for (AstNode* itemp = copyItemsp; itemp; itemp = itemp->nextp()) {
                 itemp->foreach([&](AstNodeVarRef* refp) {
                     const auto it = copies.find(refp->varp());
-                    if (it != copies.end()) refp->varp(it->second);
+                    if (it != copies.end()) {
+                        refp->varp(it->second);
+                        return;
+                    }
+                    // A member of the object, declared in classp or a class it extends: in
+                    // the method of a derived class, V3Scope finds it in the declaring class
+                    AstVarRef* const varRefp = VN_CAST(refp, VarRef);
+                    AstClass* const declClassp = VN_CAST(refp->varp()->user2p(), Class);
+                    if (varRefp && declClassp && declClassp != ownerp
+                        && !varRefp->classOrPackagep()) {
+                        varRefp->classOrPackagep(declClassp);
+                    }
                 });
             }
             ownerp->addMembersp(methodp);

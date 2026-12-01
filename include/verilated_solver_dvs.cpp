@@ -106,15 +106,18 @@ struct VlDvsProblem final {
     size_t m_size = 0;  // Its size in bytes
     std::vector<IData> m_infos;  // Of each problem variable, set once its handle is open
     std::string m_site;  // Location of the site
+    size_t m_textBytes;  // Size of its text form
+    uint32_t m_nCons = 0;  // Its constraints, hard and soft
     // Location and source text of each hard constraint of the user's, in order
     std::vector<std::pair<std::string, std::string>> m_constraints;
 
-    explicit VlDvsProblem(const char* text) {
+    explicit VlDvsProblem(const char* text)
+        : m_textBytes{std::strlen(text)} {
         dvs_builder_t* const builderp = dvs_builder_create(0, nullptr);
         if (VL_UNLIKELY(!builderp)) vlDvsReverilate("out of memory");
         dvs_text_meta_t* metap = nullptr;
         char why[256];
-        dvs_problem_t* const problemp = dvs_problem_parse_text(builderp, text, std::strlen(text),
+        dvs_problem_t* const problemp = dvs_problem_parse_text(builderp, text, m_textBytes,
                                                                &m_size, &metap, why, sizeof(why));
         if (VL_UNLIKELY(!problemp)) vlDvsReverilate(why);
         m_image.resize((m_size + sizeof(uint64_t) - 1) / sizeof(uint64_t));
@@ -126,6 +129,7 @@ struct VlDvsProblem final {
                    + std::to_string(line);
         };
         m_site = location(0, metap->line);
+        m_nCons = metap->n_cons;
         for (uint32_t i = 0; i < metap->n_cons; ++i) {
             const dvs_text_cons_t& cons = metap->cons[i];
             // Not the user's (a rand_mode() hold) if it has no location
@@ -305,6 +309,9 @@ public:
         // dv-solve takes a seed of 0 as deterministic, without diversity sampling
         uint64_t seed = rng.rand64();
         if (VL_UNLIKELY(!seed)) seed = 1;
+        const bool stats = VlSolverStats::enabled();
+        const VlSolverStats::TimePoint start
+            = stats ? VlSolverStats::now() : VlSolverStats::TimePoint{};
         int result;
         if (!nArrays) {
             result = dvs_randomize(handle.m_handlep, refs.data(), nullptr, seed);
@@ -342,8 +349,22 @@ public:
                 }
             }
         }
+        if (VL_UNLIKELY(stats)) {
+            VlSolverStats::Size size;
+            size.vars = nVars;
+            size.arrays = static_cast<uint32_t>(nArrays);
+            size.cons = problem.m_nCons;
+            size.bytes = problem.m_textBytes;
+            VlSolverStats::record(problem.m_site, "dvs", outcome(result), start, size);
+        }
         log(&problem, refs.data(), nVars, static_cast<uint32_t>(nArrays), seed, result);
         return report(result, problem, nullptr);
+    }
+    // The outcome of a solve of result, for VlSolverStats
+    static VlSolverStats::Outcome outcome(int result) {
+        return result == DVS_RANDOMIZE_OK      ? VlSolverStats::OK
+               : result == DVS_RANDOMIZE_UNSAT ? VlSolverStats::UNSAT
+                                               : VlSolverStats::FAIL;
     }
     // Warn of a failed solve of the site of problem; return if it succeeded. For a solve
     // across objects, 'parts' gives the problem of each part, the first that of the site
@@ -530,6 +551,9 @@ bool VlDvsParts::solve(VlRNG& rng) {
     std::vector<const VlDvsProblem*> problems;
     uint64_t seed = 0;
     int result = DVS_RANDOMIZE_OK;
+    const bool stats = VlSolverStats::enabled();
+    const VlSolverStats::TimePoint start
+        = stats ? VlSolverStats::now() : VlSolverStats::TimePoint{};
     // An unsatisfied call ends the cycles of the randc variables solved across objects
     // (VlDvsRandcHist), and is solved once more if a cycle took a value, as dv-solve
     // does for the randc variables of a problem solved alone
@@ -662,6 +686,18 @@ bool VlDvsParts::solve(VlRNG& rng) {
             for (VlDvsRandcHistBase* const histp : part.randcs) cycled |= histp->clear();
         }
         if (!cycled) break;
+    }
+    if (VL_UNLIKELY(stats)) {
+        VlSolverStats::Size size;
+        size.objs = static_cast<uint32_t>(nParts);
+        for (const VlDvsPart& part : context.parts) {
+            size.vars += static_cast<uint32_t>(part.problemp->m_infos.size());
+            size.arrays += dvs_handle_n_arrays(part.handlep->m_handlep);
+            size.cons += part.problemp->m_nCons;
+            size.bytes += part.problemp->m_textBytes;
+        }
+        VlSolverStats::record(context.parts[0].problemp->m_site, "dvs",
+                              VlDvsHandles::outcome(result), start, size);
     }
     if (result == DVS_RANDOMIZE_OK) vlDvsPushRandcs(context);
     VlDvsHandles::Handle& root = *context.parts[0].handlep;

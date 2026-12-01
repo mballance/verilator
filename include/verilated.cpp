@@ -3426,6 +3426,14 @@ std::string VerilatedContext::solverLogFilename() const VL_MT_SAFE {
     const VerilatedLockGuard lock{m_mutex};
     return m_ns.m_solverLogFilename;
 }
+void VerilatedContext::solverStatsFilename(const std::string& flag) VL_MT_SAFE {
+    const VerilatedLockGuard lock{m_mutex};
+    m_ns.m_solverStatsFilename = flag;
+}
+std::string VerilatedContext::solverStatsFilename() const VL_MT_SAFE {
+    const VerilatedLockGuard lock{m_mutex};
+    return m_ns.m_solverStatsFilename;
+}
 void VerilatedContext::solverProgram(const std::string& flag) VL_MT_SAFE {
     const VerilatedLockGuard lock{m_mutex};
     m_ns.m_solverProgram = flag;
@@ -3741,6 +3749,8 @@ void VerilatedContextImp::commandArgVl(const std::string& arg) {
                                m_ns.m_randSampler);
         } else if (commandArgVlString(arg, "+verilator+solver+file+", str)) {
             solverLogFilename(str);
+        } else if (commandArgVlString(arg, "+verilator+solver+stats+", str)) {
+            solverStatsFilename(str);
         } else if (commandArgVlUint64(arg, "+verilator+wno+unsatconstr+", u64, 0, 1)) {
             warnUnsatConstr(u64 == 0);  // wno means disable, so invert
         } else if (commandArgVlUint64(arg, "+verilator+seed+", u64, 0,

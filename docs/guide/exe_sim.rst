@@ -156,6 +156,20 @@ Options:
    filename for writing, and log all random solver commands and responses
    to it.
 
+.. option:: +verilator+solver+stats+<filename>
+
+   If specified, at the end of simulation write to the given filename a
+   table with a row for each randomize() site and solver: the number of
+   calls, how many succeeded, were unsatisfiable, or failed otherwise, the
+   total and the longest wall-clock time of the solver calls in
+   milliseconds, and the size of the problem: objects solved together,
+   variables, arrays, constraints, and bytes (of the constraint text for
+   dv-solve, of the SMT-LIB2 sent for an SMT solver). The rows are sorted by
+   total time, slowest first. A dv-solve site is the location of the class,
+   or of the randomize() with call; an SMT solver's is the location of the
+   first constraint of the problem. The file is written when the process
+   exits, and only if a solver was called.
+
 .. option:: +verilator+V
 
    Shows the verbose version, including configuration information.

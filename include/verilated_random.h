@@ -28,6 +28,7 @@
 
 #include "verilated.h"
 
+#include <chrono>
 #include <initializer_list>
 #include <iomanip>
 #include <iostream>
@@ -254,6 +255,34 @@ public:
 class VlSolverSession;
 
 //=============================================================================
+// Statistics of the solves of each randomize() site, written at exit to the
+// +verilator+solver+stats+ file
+
+class VlSolverStats final {
+public:
+    // TYPES
+    using TimePoint = std::chrono::steady_clock::time_point;
+    enum Outcome : uint8_t { OK, UNSAT, FAIL };  // The result of a solve
+    // The size of a problem
+    struct Size final {
+        uint32_t objs = 1;  // Objects solved together
+        uint32_t vars = 0;  // Variables
+        uint32_t arrays = 0;  // Arrays
+        uint32_t cons = 0;  // Constraints, hard and soft
+        uint64_t bytes = 0;  // Bytes of its text (dv-solve) or of the SMT-LIB2 sent (SMT)
+    };
+
+    // METHODS
+    // Whether statistics are kept: a +verilator+solver+stats+ file is given, as seen at the
+    // first solve
+    static bool enabled() VL_MT_SAFE;
+    static TimePoint now() VL_MT_SAFE { return std::chrono::steady_clock::now(); }
+    // Count a solve of the problem of site, of size, by solverp, that started at start
+    static void record(const std::string& site, const char* solverp, Outcome outcome,
+                       TimePoint start, const Size& size) VL_MT_SAFE;
+};
+
+//=============================================================================
 // Object holding constraints and variable references.
 class VlRandomizer VL_NOT_FINAL {
     // MEMBERS
@@ -285,6 +314,7 @@ class VlRandomizer VL_NOT_FINAL {
     std::vector<std::pair<std::string, std::string>>
         m_solveBefore;  // Solve-before ordering pairs (beforeVar, afterVar)
     bool m_checkOnly = false;  // Set for randomize(null)
+    bool m_statsUnsat = false;  // The solve failed as unsatisfiable, for VlSolverStats
     bool isFrozenVar(const std::string& name,
                      const VlRandomVar& var) const;  // true if this var is currently frozen
     bool hasFrozenVar() const;  // true if any var is currently rand_mode(0)-frozen
@@ -318,6 +348,7 @@ class VlRandomizer VL_NOT_FINAL {
     bool nextRandomize(VlRNGReseeds& rngr, bool checkOnly);
     // "(distinct ...)" expression per unique-constrained array
     std::vector<std::string> buildUniqueExprs() const;
+    void recordStats(bool result, VlSolverStats::TimePoint start, uint64_t bytes) const;
     void emitDefines(std::ostream& os) const;
     void emitDeclares(std::ostream& os, bool pinCurrent) const;
     void emitAsserts(std::ostream& os, const std::vector<std::string>& extras, bool named) const;

@@ -2420,8 +2420,16 @@ class RandomizeVisitor final : public VNVisitor {
 
         AstNodeExpr* const secondHalfp
             = basicFirst ? beginValp : new AstFuncRef{fl, basicRandomizep};
-        randomizep->addStmtsp(new AstAssign{fl, fvarRefp->cloneTree(false),
-                                            new AstAnd{fl, fvarRefReadp, secondHalfp}});
+        AstNodeStmt* const secondAssignp = new AstAssign{
+            fl, fvarRefp->cloneTree(false), new AstAnd{fl, fvarRefReadp, secondHalfp}};
+        if (basicFirst) {
+            randomizep->addStmtsp(secondAssignp);
+        } else {
+            // A failed solve leaves the variables as they were (IEEE 1800-2023 18.6.3), so
+            // the unconstrained ones are only randomized after a successful one
+            randomizep->addStmtsp(
+                new AstIf{fl, new AstVarRef{fl, fvarp, VAccess::READ}, secondAssignp});
+        }
 
         if (basicFirst) m_solverp->addAfterClassSolve(nodep, randomizep);
 

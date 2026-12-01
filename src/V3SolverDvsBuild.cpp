@@ -231,6 +231,7 @@
 #include "V3SolverBackend.h"
 #include "V3SolverDvs.h"
 #include "V3SolverDvsBuild.h"
+#include "V3Stats.h"
 
 #include <limits>
 #include <map>
@@ -4498,6 +4499,8 @@ public:
         }
         const std::string text = printText(sitep, problemp, size);
         dvs_builder_free_problem(m_builderp, problemp, size);
+        V3Stats::addStatSum("Randomize, dv-solve problems", 1);
+        V3Stats::addStatSum("Randomize, dv-solve problem text bytes", text.size());
         return text;
     }
     // The text of problemp, of size bytes, with the names, files and locations of the site

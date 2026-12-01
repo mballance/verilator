@@ -610,6 +610,7 @@ protected:
         std::string m_profExecFilename;  // +prof+exec+file filename
         std::string m_profVltFilename;  // +prof+vlt filename
         std::string m_solverLogFilename;  // SMT solver log filename
+        std::string m_solverStatsFilename;  // +verilator+solver+stats+ filename
         std::string m_solverProgram;  // SMT solver program
         VerilatedRandSampler m_randSampler
             = VerilatedRandSampler::SAMPLER_DEFAULT;  // Who samples randomize() results
@@ -916,6 +917,9 @@ public:
     // Internal: Solver log filename
     std::string solverLogFilename() const VL_MT_SAFE;
     void solverLogFilename(const std::string& flag) VL_MT_SAFE;
+    // Internal: Solver per-site statistics filename
+    std::string solverStatsFilename() const VL_MT_SAFE;
+    void solverStatsFilename(const std::string& flag) VL_MT_SAFE;
     // Internal: SMT solver program
     std::string solverProgram() const VL_MT_SAFE;
     void solverProgram(const std::string& flag) VL_MT_SAFE;
