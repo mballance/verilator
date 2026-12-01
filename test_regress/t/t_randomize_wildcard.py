@@ -14,7 +14,8 @@ test.scenarios('simulator')
 if not test.have_solver:
     test.skip("No constraint solver installed")
 
-test.compile()
+# Uses constructs --solver-dvs does not support yet: pin the SMT solver
+test.compile(verilator_flags2=['--solver-smt'])
 
 test.execute()
 

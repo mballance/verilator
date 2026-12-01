@@ -14,7 +14,8 @@ test.scenarios('simulator')
 if not test.have_solver:
     test.skip("No constraint solver installed")
 
-test.compile()
+# Uses constructs --solver-dvs does not support yet: pin the SMT solver
+test.compile(verilator_flags2=['--solver-smt'])
 # The distribution check requires Verilator's default sampler.
 if test.vlt:
     test.execute(all_run_flags=['+verilator+rand+sampler+default'])
