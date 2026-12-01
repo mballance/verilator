@@ -1,0 +1,45 @@
+%Error: t/t_dvs_global_array_unsup.v:116:32: Unsupported: associative array in randomize() with {...} on a class with rand class handles, or extended with constraints with --solver-dvs
+  116 |     void'(a9.randomize() with {aa[1] == 2;});
+      |                                ^~
+        ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
+%Error: t/t_dvs_global_array_unsup.v:30:9: Unsupported: associative array of another object in a constraint with --solver-dvs
+                                         : ... note: In instance 't'
+   30 |     s.aa[3] == 1;
+      |         ^
+%Error: t/t_dvs_global_array_unsup.v:31:5: Unsupported: associative array of another object in a constraint with --solver-dvs
+                                         : ... note: In instance 't'
+   31 |     foreach (s.aa[k]) s.aa[k] != 2;
+      |     ^~~~~~~
+%Error: t/t_dvs_global_array_unsup.v:38:10: Unsupported: dynamic array or queue of unpacked structs of another object in a constraint with --solver-dvs
+                                          : ... note: In instance 't'
+   38 |     s.sq.size() == 2;
+      |          ^~~~
+%Error: t/t_dvs_global_array_unsup.v:39:13: Unsupported: dynamic array or queue of unpacked structs of another object in a constraint with --solver-dvs
+                                          : ... note: In instance 't'
+   39 |     s.sq[0].m == 1;
+      |             ^
+%Error: t/t_dvs_global_array_unsup.v:45:22: Unsupported: nested array of another object in a constraint with --solver-dvs
+                                          : ... note: In instance 't'
+   45 |   constraint c {s.nq.size() == 2;}
+      |                      ^~~~
+%Error: t/t_dvs_global_array_unsup.v:50:22: Unsupported: dynamic array or queue of class handles of another object in a constraint with --solver-dvs
+                                          : ... note: In instance 't'
+   50 |   constraint c {s.hq.size() == 1;}
+      |                      ^~~~
+%Error: t/t_dvs_global_array_unsup.v:55:19: Unsupported: dynamic array or queue of values wider than 64 bits in a solve across objects with --solver-dvs
+                                          : ... note: In instance 't'
+   55 |   constraint c {s.wq.size() == 1;}
+      |                   ^~
+%Error: t/t_dvs_global_array_unsup.v:64:13: Unsupported: 'solve before' of a dynamic array or queue of another object, or an element of one with --solver-dvs
+                                          : ... note: In instance 't'
+   64 |     solve s.q before x;
+      |             ^
+%Error: t/t_dvs_global_array_unsup.v:74:14: Unsupported: 'solve before' of a dynamic array or queue of another object, or an element of one with --solver-dvs
+                                          : ... note: In instance 't'
+   74 |     solve s.q[0] before x;
+      |              ^
+%Error: t/t_dvs_global_array_unsup.v:80:45: Unsupported: dynamic array or queue of an object in a dynamic array or queue of class handles, in a constraint with --solver-dvs
+                                          : ... note: In instance 't'
+   80 |   constraint c {foreach (subs[i]) subs[i].q.size() == 2;}
+      |                                             ^~~~
+%Error: Exiting due to

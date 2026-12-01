@@ -929,7 +929,8 @@ static constexpr bool validateArgsDescriptor(const char* descrp) {
 // - 'r' read by the call
 // - 'w' written by the call (Use only if unconditionally and wholly written,
 //   that is: a preceding write can be removed. Otherwise use 'm'.)
-// - 'm' read and written (modified) by the call
+// - 'm' read and written (modified) by the call (or an AstCExpr viewing such a
+//   variable, e.g. VL_DVS_SOLVE's vlDvsField)
 // - 'f' forwarded to another callable
 // - '+' repeats the entry before it for all remaining arguments, must be last
 // - "" if the method takes no arguments
@@ -1233,6 +1234,14 @@ FOR_EACH_CMETHOD(VL_CMETHOD_ARGS_CHECK)
     macro(CALL_IMPORT_FUNCTION,               "VerilatedDpi::callImportFunction",   false,  "r+") \
     macro(CALL_IMPORT_TASK,                   "VerilatedDpi::callImportTask",       false,  "r+") \
     macro(COVERAGE_CONTROL,                   "VL_COVERAGE_CONTROL",                false,  "r+") \
+    macro(DVS_PART,                           "VL_DVS_PART",                        false,  "rrrm+") \
+    macro(DVS_PARTS_BEGIN,                    "VL_DVS_PARTS_BEGIN",                 false,  "") \
+    macro(DVS_SITE_PART,                      "VL_DVS_SITE_PART",                   false,  "rrm+") \
+    macro(DVS_SOLVE,                          "VL_DVS_SOLVE",                       false,  "rm+") \
+    macro(DVS_SOLVE_RANDC,                    "VL_DVS_SOLVE_RANDC",                 false,  "mrm+") \
+    macro(DVS_SOLVE_STD,                      "VL_DVS_SOLVE_STD",                   false,  "mrm+") \
+    macro(DVS_SOLVE_PARTS,                    "VL_DVS_SOLVE_PARTS",                 false,  "") \
+    macro(RANDOMIZER_TO_SOLVER_HEX,           "vlToSolverHex",                      PURE,   "r") \
     macro(STRING_APPEND,                      "VL_APPENDN_NN",                      false,  "mr")
 // clang-format on
 

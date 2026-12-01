@@ -10,6 +10,8 @@
 import vltest_bootstrap
 
 test.scenarios('vlt')
+# Tests the SMT back-end specifically
+test.verilator_flags3 += ['--solver-smt']
 
 out_filename = test.obj_dir + "/V" + test.name + ".tree.json"
 

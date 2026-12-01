@@ -28,6 +28,7 @@
 
 #include "verilated.h"
 
+#include <chrono>
 #include <initializer_list>
 #include <iomanip>
 #include <iostream>
@@ -78,6 +79,8 @@ public:
     int width() const { return m_width; }
     int dimension() const { return m_dimension; }
     virtual void* datap(int /*idx*/) const { return m_datap; }
+    // The registered variable itself (for an array, the container)
+    const void* varDatap() const { return m_datap; }
     std::uint32_t randModeIdx() const { return m_randModeIdx; }
     bool randModeIdxNone() const { return randModeIdx() == std::numeric_limits<unsigned>::max(); }
     void set(const std::string& idx, const std::string& val) const;
@@ -252,6 +255,34 @@ public:
 class VlSolverSession;
 
 //=============================================================================
+// Statistics of the solves of each randomize() site, written at exit to the
+// +verilator+solver+stats+ file
+
+class VlSolverStats final {
+public:
+    // TYPES
+    using TimePoint = std::chrono::steady_clock::time_point;
+    enum Outcome : uint8_t { OK, UNSAT, FAIL };  // The result of a solve
+    // The size of a problem
+    struct Size final {
+        uint32_t objs = 1;  // Objects solved together
+        uint32_t vars = 0;  // Variables
+        uint32_t arrays = 0;  // Arrays
+        uint32_t cons = 0;  // Constraints, hard and soft
+        uint64_t bytes = 0;  // Bytes of its text (dv-solve) or of the SMT-LIB2 sent (SMT)
+    };
+
+    // METHODS
+    // Whether statistics are kept: a +verilator+solver+stats+ file is given, as seen at the
+    // first solve
+    static bool enabled() VL_MT_SAFE;
+    static TimePoint now() VL_MT_SAFE { return std::chrono::steady_clock::now(); }
+    // Count a solve of the problem of site, of size, by solverp, that started at start
+    static void record(const std::string& site, const char* solverp, Outcome outcome,
+                       TimePoint start, const Size& size) VL_MT_SAFE;
+};
+
+//=============================================================================
 // Object holding constraints and variable references.
 class VlRandomizer VL_NOT_FINAL {
     // MEMBERS
@@ -283,6 +314,7 @@ class VlRandomizer VL_NOT_FINAL {
     std::vector<std::pair<std::string, std::string>>
         m_solveBefore;  // Solve-before ordering pairs (beforeVar, afterVar)
     bool m_checkOnly = false;  // Set for randomize(null)
+    bool m_statsUnsat = false;  // The solve failed as unsatisfiable, for VlSolverStats
     bool isFrozenVar(const std::string& name,
                      const VlRandomVar& var) const;  // true if this var is currently frozen
     bool hasFrozenVar() const;  // true if any var is currently rand_mode(0)-frozen
@@ -316,6 +348,7 @@ class VlRandomizer VL_NOT_FINAL {
     bool nextRandomize(VlRNGReseeds& rngr, bool checkOnly);
     // "(distinct ...)" expression per unique-constrained array
     std::vector<std::string> buildUniqueExprs() const;
+    void recordStats(bool result, VlSolverStats::TimePoint start, uint64_t bytes) const;
     void emitDefines(std::ostream& os) const;
     void emitDeclares(std::ostream& os, bool pinCurrent) const;
     void emitAsserts(std::ostream& os, const std::vector<std::string>& extras, bool named) const;
@@ -493,13 +526,22 @@ public:
     void clear_var_disabled(const std::string& name) { m_disabledVars.erase(name); }
 
     // ---  write_var to register variables  ---
+    // True if 'name' is registered for the variable at 'datap'. A variable with a dynamic
+    // dimension is registered again in each randomize(). A shallow copy (IEEE 1800-2023
+    // 8.12) copies this table, still pointing at the original's variables, so the copy's
+    // registration must replace the entry, as __VupdateRandVars does for the others.
+    bool isRegistered(const std::string& name, const void* datap) const {
+        const auto it = m_vars.find(name);
+        return it != m_vars.end() && it->second->varDatap() == datap;
+    }
+
     // Register scalar variable (non-struct, basic type)
     template <typename T>
     typename std::enable_if<!VlContainsCustomStruct<T>::value && !IsVlUnpacked<T>::value,
                             void>::type
     write_var(T& var, int width, const std::string& name, int dimension,
               std::uint32_t randmodeIdx = std::numeric_limits<std::uint32_t>::max()) {
-        if (m_vars.find(name) != m_vars.end()) return;
+        if (isRegistered(name, &var)) return;
         // TODO: make_unique once VlRandomizer is per-instance not per-ref
         m_vars[name]
             = std::make_shared<const VlRandomVar>(name, width, &var, dimension, randmodeIdx);
@@ -518,7 +560,7 @@ public:
     typename std::enable_if<!VlContainsCustomStruct<T>::value, void>::type
     write_var(VlQueue<T, N_MaxSize>& var, int width, const char* name, int dimension,
               std::uint32_t randmodeIdx = std::numeric_limits<std::uint32_t>::max()) {
-        if (m_vars.find(name) == m_vars.end()) {
+        if (!isRegistered(name, &var)) {
             m_vars[name] = std::make_shared<const VlRandomArrayVarTemplate<VlQueue<T, N_MaxSize>>>(
                 name, width, &var, dimension, randmodeIdx);
         }
@@ -543,7 +585,7 @@ public:
     write_var(VlUnpacked<T, N_Depth>& var, uint32_t width, const std::string& name,
               uint32_t dimension,
               std::uint32_t randmodeIdx = std::numeric_limits<std::uint32_t>::max()) {
-        if (m_vars.find(name) == m_vars.end()) {
+        if (!isRegistered(name, &var)) {
             m_vars[name]
                 = std::make_shared<const VlRandomArrayVarTemplate<VlUnpacked<T, N_Depth>>>(
                     name, width, &var, dimension, randmodeIdx);
@@ -569,7 +611,7 @@ public:
     typename std::enable_if<!VlContainsCustomStruct<T_Value>::value, void>::type
     write_var(VlAssocArray<T_Key, T_Value>& var, int width, const char* name, int dimension,
               std::uint32_t randmodeIdx = std::numeric_limits<std::uint32_t>::max()) {
-        if (m_vars.find(name) == m_vars.end()) {
+        if (!isRegistered(name, &var)) {
             std::vector<size_t> keyWidths;
             VlRandomAssocKeyWidths<VlAssocArray<T_Key, T_Value>>::push(keyWidths);
             m_vars[name]

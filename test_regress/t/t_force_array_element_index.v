@@ -222,16 +222,18 @@ module t;
     end
     release u.m3[1][2][3];
 
-    // A 64-bit index is truncated to the array's index width, forced or not.
+    // A 64-bit index, forced or not.
     wide = 64'd9;
     #1;
     `checkh(rdwide, 8'h19)
     force u.mem[9] = 8'h5a;
     #1;
     `checkh(rdwide, 8'h5a)
-    wide = 64'h1_0000_0009;  // truncates to 9, same element
+    // Out of range, and not cut to the address bits, so not mem[9]: the read gives X
+    // (IEEE 1800-2023 7.4.5), here the --x-assign value
+    wide = 64'h1_0000_0009;
     #1;
-    `checkh(rdwide, 8'h5a)
+    if (rdwide === 8'h5a) `stop;
     release u.mem[9];
 
     // An array indexed by itself: the inner read is an ordinary read, so forcing

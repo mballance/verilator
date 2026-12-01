@@ -1613,7 +1613,13 @@ class WidthVisitor final : public VNVisitor {
             AstNodeDType* const selwidthDTypep = nodep->findBitOrLogicDType(
                 selwidth, selwidth, nodep->bitp()->dtypep()->numeric(),
                 nodep->bitp()->isFourstateOrNoDtype());
-            if (widthBad(nodep->bitp(), selwidthDTypep) && nodep->bitp()->width() != 32) {
+            // On a second visit, a signed index sign extended by one bit below
+            const AstExtendS* const extendSp = VN_CAST(nodep->bitp(), ExtendS);
+            const bool ownExtend = extendSp && extendSp->didWidth()
+                                   && extendSp->width() == selwidth + 1
+                                   && extendSp->lhsp()->width() <= selwidth;
+            if (widthBad(nodep->bitp(), selwidthDTypep) && nodep->bitp()->width() != 32
+                && !ownExtend) {
                 nodep->v3widthWarn(selwidth, nodep->bitp()->width(),
                                    "Bit extraction of array["
                                        << frommsb << ":" << fromlsb << "] requires " << selwidth
@@ -1630,10 +1636,12 @@ class WidthVisitor final : public VNVisitor {
             if (!m_doGenerate) {
                 // Must check bounds before adding a select that truncates the bound
                 // Note we've already subtracted off LSB
+                bool constOutOfRange = false;
                 if (const AstConst* const constp = VN_CAST(nodep->bitp(), Const)) {
                     const bool hasAnyXZ = constp->num().isAnyXZ();
                     if (hasAnyXZ || constp->toSInt() > (frommsb - fromlsb)
                         || constp->toSInt() < 0) {
+                        constOutOfRange = !hasAnyXZ;
                         // Suppress in dead/parameterized template modules
                         if (!(m_modep && (m_modep->dead() || m_modep->parameterizedTemplate()))) {
                             std::stringstream val;
@@ -1648,9 +1656,76 @@ class WidthVisitor final : public VNVisitor {
                         }
                     }
                 }
-                widthCheckSized(nodep, "Extract Range", nodep->bitp(), selwidthDTypep, EXTEND_EXP,
-                                false /*NOWARN*/);
+                fixArraySelIndexWidth(nodep, selwidth, selwidthDTypep, constOutOfRange);
             }
+        }
+    }
+    void fixArraySelIndexWidth(AstArraySel* nodep, int selwidth, AstNodeDType* selwidthDTypep,
+                               bool constOutOfRange) {
+        // IEEE 1800-2023 7.4.5 (7.4.6 in 1800-2017): an out-of-bounds index is invalid;
+        // a read returns the Table 7-1 default and a write is ignored. V3Unknown adds that
+        // bounds check, comparing at the index's width, so the index must not be cut down
+        // to 'selwidth' (the bits needed to address the array) when it can hold a value
+        // that does not fit: a[i+1] at the last i of 'int a[4]' must not wrap to a[0].
+        // An index that is narrower and unsigned can't be out of range for a power-of-2
+        // array, so it is extended as before, and needs no check.
+        AstNodeExpr* const bitp = nodep->bitp();
+        const int bitWidth = bitp->width();
+        const int maxWidth = std::max(selwidth, 32);
+        AstConst* const constp = VN_CAST(bitp, Const);
+        if (constp && !constOutOfRange) {
+            // In range (or X/Z, handled by V3Unknown), cutting it loses nothing
+            widthCheckSized(nodep, "Extract Range", bitp, selwidthDTypep, EXTEND_EXP,
+                            false /*NOWARN*/);
+        } else if (constp) {
+            // Out of range constant, already warned about: keep it out of range
+            FileLine* const flp = constp->fileline();
+            // Low 'maxWidth' bits, or all ones if negative or the upper bits are set
+            V3Number num{constp, maxWidth, constp->num()};
+            bool saturate = constp->isSigned() && constp->num().isNegative();
+            if (bitWidth > maxWidth) {
+                V3Number upper{constp, bitWidth - maxWidth};
+                upper.opSel(constp->num(), bitWidth - 1, maxWidth);
+                if (!upper.isEqZero()) saturate = true;
+            }
+            if (saturate) num.setAllBits1();
+            AstConst* const newp = new AstConst{flp, num};
+            constp->replaceWith(newp);
+            VL_DO_DANGLING(pushDeletep(constp), constp);
+        } else if (bitWidth > maxWidth && bitp->isPure()) {
+            // Wide: saturate to all ones (out of range) if any upper bit is set
+            FileLine* const flp = bitp->fileline();
+            VNRelinker linker;
+            bitp->unlinkFrBack(&linker);
+            AstNodeExpr* const upperp
+                = new AstSel{flp, bitp->cloneTreePure(false), maxWidth, bitWidth - maxWidth};
+            upperp->didWidth(true);
+            AstNodeExpr* const condp = new AstRedOr{flp, upperp};
+            condp->dtypeSetBit();
+            AstNodeExpr* const lowerp = new AstSel{flp, bitp, 0, maxWidth};
+            lowerp->didWidth(true);
+            V3Number ones{bitp, maxWidth};
+            ones.setAllBits1();
+            AstNodeExpr* const newp = new AstCond{flp, condp, new AstConst{flp, ones}, lowerp};
+            newp->dtypeFrom(lowerp);
+            linker.relink(newp);
+        } else if (bitWidth > maxWidth) {
+            // Impure wide index, rare: cut as before
+            widthCheckSized(nodep, "Extract Range", bitp, selwidthDTypep, EXTEND_EXP,
+                            false /*NOWARN*/);
+        } else if (bitWidth > selwidth) {
+            // Keep as is; V3Unknown compares at this width (unsigned, so a negative
+            // signed value is out of range too)
+        } else if (bitp->isSigned()) {
+            // A signed index no wider than 'selwidth' may be negative; sign extend by one
+            // bit so a negative value is out of range when compared unsigned
+            AstNodeDType* const dtypep
+                = nodep->findBitOrLogicDType(selwidth + 1, selwidth + 1, bitp->dtypep()->numeric(),
+                                             bitp->isFourstateOrNoDtype());
+            widthCheckSized(nodep, "Extract Range", bitp, dtypep, EXTEND_EXP, false /*NOWARN*/);
+        } else {
+            widthCheckSized(nodep, "Extract Range", bitp, selwidthDTypep, EXTEND_EXP,
+                            false /*NOWARN*/);
         }
     }
 

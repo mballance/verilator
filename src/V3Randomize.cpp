@@ -877,6 +877,14 @@ class RandomizeMarkVisitor final : public VNVisitor {
     void visit(AstNodeExpr* nodep) override {
         iterateChildrenConst(nodep);
         if (!m_constraintExprGenp && !m_inStdWith) return;
+        // A comparison of class handles is a state value: randomize() never changes a handle
+        // (IEEE 1800-2023 18.4), so a guard like 'h != null' is known before the solve
+        if (const AstNodeBiop* const biopp = VN_CAST(nodep, NodeBiop)) {
+            if (biopp->lhsp()->isClassHandleValue() && biopp->rhsp()->isClassHandleValue()) {
+                nodep->user1(false);
+                return;
+            }
+        }
         nodep->user1(anyOpRandDependent(nodep));
     }
     void visit(AstArg* nodep) override {
@@ -1253,12 +1261,40 @@ class RandomizeVisitor final : public VNVisitor {
                 return isSimilarNode(withASp->fromp(), argASp->fromp())
                        && withIdxp->num().isCaseEq(argIdxp->num());
             }
-            // Index must be Sel type, extract VarRef using fromp()
-            if (!VN_IS(withASp->bitp(), Sel) || !VN_IS(argASp->bitp(), Sel)) return false;
-            const AstNodeExpr* const withIdxp = VN_AS(withASp->bitp(), Sel)->fromp();
-            const AstNodeExpr* const argIdxp = VN_AS(argASp->bitp(), Sel)->fromp();
+            // An index narrower than the address is extended, a wider one kept (V3Width,
+            // IEEE 1800-2023 7.4.5), or cut by a Sel if impure: compare what is under it
+            const auto underIdxp = [](const AstNodeExpr* idxp) {
+                while (true) {
+                    if (const AstSel* const selp = VN_CAST(idxp, Sel)) {
+                        idxp = selp->fromp();
+                    } else if (const AstNodeUniop* const extp = VN_CAST(idxp, Extend)) {
+                        idxp = extp->lhsp();
+                    } else if (const AstNodeUniop* const extp = VN_CAST(idxp, ExtendS)) {
+                        idxp = extp->lhsp();
+                    } else {
+                        return idxp;
+                    }
+                }
+            };
             return isSimilarNode(withASp->fromp(), argASp->fromp())
-                   && isSimilarNode(withIdxp, argIdxp);
+                   && isSimilarNode(underIdxp(withASp->bitp()), underIdxp(argASp->bitp()));
+        }
+        // Member of an unpacked struct (s.x)
+        if (VN_IS(argExprp, StructSel) && VN_IS(withExprp, StructSel)) {
+            return withExprp->name() == argExprp->name()
+                   && isSimilarNode(VN_AS(withExprp, StructSel)->fromp(),
+                                    VN_AS(argExprp, StructSel)->fromp());
+        }
+        // Element of a dynamic array or queue (q[i])
+        const AstCMethodHard* const withAtp = VN_CAST(withExprp, CMethodHard);
+        const AstCMethodHard* const argAtp = VN_CAST(argExprp, CMethodHard);
+        if (withAtp && argAtp && withAtp->method() == VCMethod::ARRAY_AT
+            && argAtp->method() == VCMethod::ARRAY_AT) {
+            return isSimilarNode(withAtp->fromp(), argAtp->fromp())
+                   && isSimilarNode(withAtp->pinsp(), argAtp->pinsp());
+        }
+        if (VN_IS(argExprp, Const) && VN_IS(withExprp, Const)) {
+            return VN_AS(withExprp, Const)->num().isCaseEq(VN_AS(argExprp, Const)->num());
         }
         return false;
     }
@@ -2166,8 +2202,18 @@ class RandomizeVisitor final : public VNVisitor {
                 AstVar* const randcVarp = newRandcVarsp(memberVarp, nodep);
                 AstVarRef* const refp
                     = new AstVarRef{memberVarp->fileline(), classp, memberVarp, VAccess::WRITE};
-                AstNodeStmt* const stmtp = newRandStmtsp(fl, refp, randcVarp, basicFvarp);
+                AstNodeStmt* stmtp = newRandStmtsp(fl, refp, randcVarp, basicFvarp);
                 if (!refp->backp()) VL_DO_DANGLING(refp->deleteTree(), refp);
+                // An array of class handles: its rand_mode() covers the randomize() of each
+                // element (that of a scalar's element covers its own assignment)
+                const AstNodeDType* leafp = dtypep;
+                while (VN_IS(leafp, NodeArrayDType) || VN_IS(leafp, DynArrayDType)
+                       || VN_IS(leafp, QueueDType) || VN_IS(leafp, AssocArrayDType)) {
+                    leafp = leafp->subDTypep()->skipRefp();
+                }
+                if (stmtp && VN_IS(leafp, ClassRefDType)) {
+                    stmtp = wrapIfRandMode(nodep, memberVarp, stmtp);
+                }
                 basicRandomizep->addStmtsp(
                     new AstBegin{fl, m_uniqueNames.get("__VrandBlock"), stmtp, false});
             }
@@ -2430,7 +2476,8 @@ class RandomizeVisitor final : public VNVisitor {
 
         // Detect global-constraint ownership BEFORE the constraint items are
         // unlinked into setup tasks below (after that the member-selects are gone).
-        const bool basicFirst = classOwnsGlobalConstraint(nodep);
+        const bool basicFirst
+            = classOwnsGlobalConstraint(nodep) || m_solverp->basicRandomizeFirst(nodep);
 
         FileLine* const fl = nodep->fileline();
         AstFunc* const randomizep = V3Randomize::newRandomizeFunc(m_memberMap, nodep);
@@ -2469,8 +2516,16 @@ class RandomizeVisitor final : public VNVisitor {
 
         AstNodeExpr* const secondHalfp
             = basicFirst ? beginValp : new AstFuncRef{fl, basicRandomizep};
-        randomizep->addStmtsp(new AstAssign{fl, fvarRefp->cloneTree(false),
-                                            new AstAnd{fl, fvarRefReadp, secondHalfp}});
+        AstNodeStmt* const secondAssignp = new AstAssign{
+            fl, fvarRefp->cloneTree(false), new AstAnd{fl, fvarRefReadp, secondHalfp}};
+        if (basicFirst) {
+            randomizep->addStmtsp(secondAssignp);
+        } else {
+            // A failed solve leaves the variables as they were (IEEE 1800-2023 18.6.3), so
+            // the unconstrained ones are only randomized after a successful one
+            randomizep->addStmtsp(
+                new AstIf{fl, new AstVarRef{fl, fvarp, VAccess::READ}, secondAssignp});
+        }
 
         if (basicFirst) m_solverp->addAfterClassSolve(nodep, randomizep);
 
@@ -2702,6 +2757,23 @@ class RandomizeVisitor final : public VNVisitor {
                                    new AstVarRef{nodep->fileline(), randomizeFuncp->fvarp(),
                                                  VAccess::READ},
                                    basicMethodp}});
+                // IEEE 1800-2023 18.4: an enum takes one of its values, that at the random
+                // value modulo their count; constraints naming it are solved after this. (An
+                // enum with every value of its width needs nothing.)
+                AstEnumDType* const enumDtp
+                    = VN_CAST(exprp->dtypep()->skipRefToEnump(), EnumDType);
+                if (enumDtp && V3Number::log2bQuad(enumDtp->itemCount()) < enumDtp->width()) {
+                    FileLine* const fl = exprp->fileline();
+                    AstModDiv* const moddivp = new AstModDiv{
+                        fl, new AstVarRef{fl, refvarp, VAccess::READ},
+                        new AstConst{fl, AstConst::WidthedValue{}, enumDtp->width(),
+                                     static_cast<uint32_t>(enumDtp->itemCount())}};
+                    moddivp->dtypep(enumDtp);
+                    basicStmtsp = AstNode::addNextNull(
+                        basicStmtsp,
+                        new AstAssign{fl, new AstVarRef{fl, refvarp, VAccess::WRITE},
+                                      new AstArraySel{fl, enumValueTabRefp(enumDtp), moddivp}});
+                }
             }
             if (basicStmtsp) randomizeFuncp->addStmtsp(basicStmtsp);
             if (withp) {

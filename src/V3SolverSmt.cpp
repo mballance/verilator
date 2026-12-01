@@ -61,6 +61,27 @@ VL_DEFINE_DEBUG_FUNCTIONS;
 
 class SmtUtil final {
 public:
+    // Returns MemberRef chain, with deepest VarRef being reference to deepestVarp
+    static AstNodeExpr* buildMemberRefExprp(AstNodeExpr* exprp, AstVar* deepestVarp) {
+        UASSERT_OBJ(VN_IS(exprp, MemberRef) || VN_IS(exprp, VarRef), exprp,
+                    "Should be MemberRef or VarRef");
+
+        AstNodeExpr* resExprp = nullptr;
+        if (const AstMemberRef* const memberRefp = VN_CAST(exprp, MemberRef)) {
+            resExprp = buildMemberRefExprp(memberRefp->fromp(), nullptr);
+            AstVar* varp = memberRefp->varp();
+            if (deepestVarp) varp = deepestVarp;
+            resExprp = new AstMemberRef{exprp->fileline(), resExprp, varp};
+        } else if (const AstVarRef* const varRefp = VN_CAST(exprp, VarRef)) {
+            AstVar* varp = varRefp->varp();
+            if (deepestVarp) varp = deepestVarp;
+            resExprp = new AstVarRef{exprp->fileline(), VN_AS(varp->user2p(), NodeModule), varp,
+                                     VAccess::READWRITE};
+        }
+
+        resExprp->user1(true);
+        return resExprp;
+    }
     // Walk up the extends chain from classp to find the nearest ancestor (starting
     // with classp itself) that has its own persistent VlRandomizer generator
     // variable (stored in AstClass::user3p()). That is normally classp itself, or
@@ -168,6 +189,11 @@ class ConstraintExprVisitor final : public VNVisitor {
     VInsertionSet<AstVar*>* m_sizeConstrainedArraysp = nullptr;  // Arrays with size constraints
     AstNodeExpr* m_conditionp = nullptr;  // Condition under which current expression is defined
                                           // (nullptr == always defined)
+    // SMT Bool text, true if the reads of the current constraint through class handles are
+    // defined, with each handle not null (nullptr == none read); see addDefined()
+    AstNodeExpr* m_definedp = nullptr;
+    // Those of the top-level if m_foldTakerp replaces
+    AstNodeExpr* m_foldDefinedp = nullptr;
     AstNodeFTask* m_prepareConstrainedArraysp = nullptr;  // Grow arrays for indexed struct access
     uint32_t* m_uniqueConstraintIdp = nullptr;  // Current ID of unique call
     V3UniqueNames& m_uniqueNames;  // Unique names of temporaries, and of blocks holding them
@@ -176,6 +202,8 @@ class ConstraintExprVisitor final : public VNVisitor {
     AstNode* m_firstExpressionInsideIndexp = nullptr;
     AstBegin* m_foreachBodyp = nullptr;  // Holder of the body of the innermost constraint-foreach
     std::set<const AstVar*> m_foreachIdxVars;  // Index vars of all enclosing constraint-foreaches
+    // First index var of each enclosing constraint-foreach -> the array it iterates
+    std::map<const AstVar*, const AstNodeExpr*> m_foreachIdxArrays;
     // Solver variables named by constraints folded into a single expression (m_wantSingle)
     // by a top-level if; empty except between that fold and m_foldTakerp taking them over
     std::set<std::string> m_constraintVars;
@@ -196,6 +224,7 @@ class ConstraintExprVisitor final : public VNVisitor {
                         // indices of complex expression in constraint" error
 
         std::string m_smtName;  // string name for shouldWriteVar checking
+        AstNodeExpr* m_inBoundsp = nullptr;  // Indexes on the path are in range, if checked
 
     public:
         void addVarNamePart(AstSFormatF* const nodep, std::string&& name) {
@@ -226,6 +255,18 @@ class ConstraintExprVisitor final : public VNVisitor {
         }
 
         AstMemberRef* accessTree() { return m_topNestedArrayMemberRefp; }
+        // An index on the path, known when the constraint is built, must be in range for
+        // the element to exist (IEEE 1800-2023 7.4.5)
+        // (added outermost select first, so a later one, read through, goes first)
+        void addInBounds(AstNodeExpr* condp) {
+            m_inBoundsp
+                = m_inBoundsp ? new AstLogAnd{condp->fileline(), condp, m_inBoundsp} : condp;
+        }
+        // Registration of the element guarded by the in-range check, if any
+        AstNodeStmt* guardStmt(AstNodeStmt* stmtp) const {
+            if (!m_inBoundsp) return stmtp;
+            return new AstIf{stmtp->fileline(), m_inBoundsp->cloneTreePure(false), stmtp};
+        }
         const std::string& smtName() { return m_smtName; }
 
         AstStmtExpr* makeWriteVarStmt(AstVar* varp, AstVar* genp) {
@@ -262,6 +303,7 @@ class ConstraintExprVisitor final : public VNVisitor {
             : m_topNestedArrayMemberRefp{topMemberRefp}
             , m_firstExpressionInsideIndexPointerp{pointerToFirstExprp} {}
         ~NestedAccessPath() {
+            if (m_inBoundsp) VL_DO_CLEAR(m_inBoundsp->deleteTree(), m_inBoundsp = nullptr);
             if (m_nestedNameFormatp) {
                 VL_DO_CLEAR(m_nestedNameFormatTopp->deleteTree(),
                             m_nestedNameFormatTopp = nullptr);
@@ -535,6 +577,17 @@ class ConstraintExprVisitor final : public VNVisitor {
         }
         return exprp;
     }
+    // True if exprp has an SMT bit-vector sort, which an in-range condition can make 0
+    static bool isBitVectorOperand(const AstNodeExpr* exprp) {
+        const AstNodeDType* const dtp = exprp->dtypep() ? exprp->dtypep()->skipRefp() : nullptr;
+        if (!dtp) return true;
+        if (const AstNodeUOrStructDType* const sdtp = VN_CAST(dtp, NodeUOrStructDType)) {
+            return sdtp->packed();
+        }
+        return !VN_IS(dtp, UnpackArrayDType) && !VN_IS(dtp, DynArrayDType)
+               && !VN_IS(dtp, QueueDType) && !VN_IS(dtp, AssocArrayDType)
+               && !VN_IS(dtp, WildcardArrayDType) && !VN_IS(dtp, ClassRefDType);
+    }
     AstSFormatF* editSMT(AstNodeExpr* nodep, AstNodeExpr* lhsp = nullptr,
                          AstNodeExpr* rhsp = nullptr, AstNodeExpr* thsp = nullptr) {
         // Replace incomputable (result-dependent) expression with SMT expression
@@ -550,7 +603,15 @@ class ConstraintExprVisitor final : public VNVisitor {
         AstNodeExpr* lhsCondp = nullptr;
         AstNodeExpr* rhsCondp = nullptr;
         AstNodeExpr* thsCondp = nullptr;
+        // An operand that is not a bit-vector (an array, or an element that is named, not
+        // read) can't read 0 itself: its in-range condition goes to the enclosing read
+        const bool lhsPass = lhsp && !isBitVectorOperand(lhsp);
+        const bool rhsPass = rhsp && !isBitVectorOperand(rhsp);
+        const bool thsPass = thsp && !isBitVectorOperand(thsp);
 
+        // A state first operand of an implication or a conditional operator is a guard of
+        // the reads of the others (see addDefined)
+        const bool guards = (VN_IS(nodep, LogIf) || VN_IS(nodep, Cond)) && lhsp && !lhsp->user1();
         if (lhsp) {
             VL_RESTORER(m_conditionp);
             m_conditionp = nullptr;
@@ -558,22 +619,34 @@ class ConstraintExprVisitor final : public VNVisitor {
                          NodeExpr);
             lhsCondp = m_conditionp;
         }
+        AstNodeExpr* rhsDefinedp = nullptr;
+        AstNodeExpr* thsDefinedp = nullptr;
         if (rhsp) {
             VL_RESTORER(m_conditionp);
             m_conditionp = nullptr;
+            AstNodeExpr* const outerDefinedp
+                = guards ? std::exchange(m_definedp, nullptr) : nullptr;
             rhsp = VN_AS(iterateSubtreeReturnEdits(rhsp->backp() ? rhsp->unlinkFrBack() : rhsp),
                          NodeExpr);
             rhsCondp = m_conditionp;
+            if (guards) rhsDefinedp = std::exchange(m_definedp, outerDefinedp);
         }
         if (thsp) {
             VL_RESTORER(m_conditionp);
             m_conditionp = nullptr;
+            AstNodeExpr* const outerDefinedp
+                = guards ? std::exchange(m_definedp, nullptr) : nullptr;
             thsp = VN_AS(iterateSubtreeReturnEdits(thsp->backp() ? thsp->unlinkFrBack() : thsp),
                          NodeExpr);
             thsCondp = m_conditionp;
+            if (guards) thsDefinedp = std::exchange(m_definedp, outerDefinedp);
         }
+        if (lhsPass) addCondition(std::exchange(lhsCondp, nullptr));
+        if (rhsPass) addCondition(std::exchange(rhsCondp, nullptr));
+        if (thsPass) addCondition(std::exchange(thsCondp, nullptr));
 
         AstNodeExpr* argsp = nullptr;
+        AstNodeExpr* lhsArgp = nullptr;
         for (string::iterator pos = smtExpr.begin(); pos != smtExpr.end(); ++pos) {
             if (pos[0] == '%') {
                 ++pos;
@@ -582,7 +655,8 @@ class ConstraintExprVisitor final : public VNVisitor {
                 case 'l':
                     pos[0] = 's';
                     UASSERT_OBJ(lhsp, nodep, "emitSMT() references undef node");
-                    argsp = AstNode::addNext(argsp, wrapWithCond(lhsp, lhsCondp, lhsWidth));
+                    lhsArgp = wrapWithCond(lhsp, lhsCondp, lhsWidth);
+                    argsp = AstNode::addNext(argsp, lhsArgp);
                     lhsp = nullptr;
                     break;
                 case 'r':
@@ -604,6 +678,20 @@ class ConstraintExprVisitor final : public VNVisitor {
         UASSERT_OBJ(!lhsp, nodep, "Missing emitSMT %l for " << lhsp);
         UASSERT_OBJ(!rhsp, nodep, "Missing emitSMT %r for " << rhsp);
         UASSERT_OBJ(!thsp, nodep, "Missing emitSMT %t for " << thsp);
+        if (rhsDefinedp || thsDefinedp) {
+            FileLine* const fl = nodep->fileline();
+            AstNodeExpr* const guardp = lhsArgp->cloneTree(false);
+            if (VN_IS(nodep, LogIf)) {
+                addDefined(new AstSFormatF{fl, "(=> (__Vbool %s) %s)", false,
+                                           AstNode::addNext(guardp, rhsDefinedp)});
+            } else {
+                if (!rhsDefinedp) rhsDefinedp = new AstSFormatF{fl, "true", false, nullptr};
+                if (!thsDefinedp) thsDefinedp = new AstSFormatF{fl, "true", false, nullptr};
+                addDefined(new AstSFormatF{
+                    fl, "(ite (__Vbool %s) %s %s)", false,
+                    AstNode::addNext(AstNode::addNext(guardp, rhsDefinedp), thsDefinedp)});
+            }
+        }
         AstSFormatF* const newp = new AstSFormatF{nodep->fileline(), smtExpr, false, argsp};
 
         nodep->replaceWith(newp);
@@ -644,14 +732,24 @@ class ConstraintExprVisitor final : public VNVisitor {
         // checks below recognize types spelled as `typedef <scalar> <name>[$]`.
         AstNodeDType* const arrDtp = arrayp->unlinkFrBack()->dtypep()->skipRefp();
         AstNodeExpr* selp = nullptr;
-        if (VN_IS(arrDtp, QueueDType) || VN_IS(arrDtp, DynArrayDType))
+        if (VN_IS(arrDtp, QueueDType) || VN_IS(arrDtp, DynArrayDType)) {
             selp = new AstCMethodHard{fl, arrayp, VCMethod::ARRAY_AT, idxp};
-        else if (VN_IS(arrDtp, UnpackArrayDType))
+        } else if (const AstUnpackArrayDType* const adtypep = VN_CAST(arrDtp, UnpackArrayDType)) {
+            // idxp is a loop variable of a 'foreach' over the array, an index of its range;
+            // the select is of the storage index, from the low one
+            if (const int lo = adtypep->declRange().lo()) {
+                AstConst* const lop = new AstConst{fl, AstConst::DTyped{}, idxp->dtypep()};
+                lop->num().setLong(static_cast<uint32_t>(lo));
+                AstNodeExpr* const subp = new AstSub{fl, idxp, lop};
+                subp->dtypeFrom(idxp);
+                idxp = subp;
+            }
             selp = new AstArraySel{fl, arrayp, idxp};
-        else if (VN_IS(arrDtp, AssocArrayDType))
+        } else if (VN_IS(arrDtp, AssocArrayDType)) {
             selp = new AstAssocSel{fl, arrayp, idxp};
-        else if (VN_IS(arrDtp, WildcardArrayDType))
+        } else if (VN_IS(arrDtp, WildcardArrayDType)) {
             selp = new AstWildcardSel{fl, arrayp, idxp};
+        }
         UASSERT_OBJ(selp, arrayp, "Selecting from non-array?");
         selp->dtypep(arrDtp->subDTypep());
         return selp;
@@ -760,13 +858,14 @@ class ConstraintExprVisitor final : public VNVisitor {
         return newTextAppendp(
             flp, varp, new AstConcatN{flp, new AstConst{flp, AstConst::String{}, " "}, termp});
     }
-    // The SMT operator 'op' applied to the terms in 'varp', or 'identity' if there are none
+    // The SMT operator 'op' applied to the terms in 'varp', or 'identity' if there are none.
+    // 'identity' leads the terms, as SMT-LIB needs two operands where there may be one term.
     static AstCond* newTextApplyp(FileLine* flp, AstVar* varp, const std::string& op,
                                   const std::string& identity) {
         AstNodeExpr* const isEmptyp = new AstEqN{flp, new AstVarRef{flp, varp, VAccess::READ},
                                                  new AstConst{flp, AstConst::String{}, ""}};
         AstNodeExpr* const openp
-            = new AstConcatN{flp, new AstConst{flp, AstConst::String{}, "(" + op},
+            = new AstConcatN{flp, new AstConst{flp, AstConst::String{}, "(" + op + " " + identity},
                              new AstVarRef{flp, varp, VAccess::READ}};
         AstNodeExpr* const appliedp
             = new AstConcatN{flp, openp, new AstConst{flp, AstConst::String{}, ")"}};
@@ -804,7 +903,9 @@ class ConstraintExprVisitor final : public VNVisitor {
     // Place a solver-registration statement: into the enclosing foreach body when it
     // references an enclosing foreach index (so it is not hoisted out of the index's
     // scope), otherwise into the init block.
-    void addRegistrationStmt(AstNodeStmt* const stmtp, AstBegin* const initp) {
+    void addRegistrationStmt(AstNodeStmt* stmtp, AstBegin* const initp) {
+        // An element on a nested access path is registered only if it exists
+        if (m_nestedAccessp) stmtp = m_nestedAccessp->guardStmt(stmtp);
         if (m_foreachBodyp && referencesForeachIdx(stmtp)) {
             // Appending to the body mid-iteration is safe: visit(AstNodeStmt) is a
             // no-op so the appended node is not re-processed, and prependDistPreamble()
@@ -909,6 +1010,20 @@ class ConstraintExprVisitor final : public VNVisitor {
                && !AstClass::isClassRelated(m_classp, declClassp);
     }
 
+    // Whether dtypep, or an unpacked array of it, is a dynamic array, queue or associative
+    // array at some dimension
+    static bool hasDynamicDim(const AstNodeDType* dtypep) {
+        while (true) {
+            dtypep = dtypep->skipRefp();
+            if (VN_IS(dtypep, DynArrayDType) || VN_IS(dtypep, QueueDType)
+                || VN_IS(dtypep, AssocArrayDType)) {
+                return true;
+            }
+            const AstUnpackArrayDType* const adtypep = VN_CAST(dtypep, UnpackArrayDType);
+            if (!adtypep) return false;
+            dtypep = adtypep->subDTypep();
+        }
+    }
     AstBegin* getInitp(AstVar* const varp, const bool memberrefOrStructSel,
                        AstNodeModule* const classp) const {
         if (m_inlineInitBlockp) return m_inlineInitBlockp;
@@ -1331,8 +1446,14 @@ class ConstraintExprVisitor final : public VNVisitor {
             // held by its own class, is applied on each call
             AstNodeModule* const classp
                 = foreignStatic ? m_classp : getLeftmostVarModulep(memberRefp, varp);
+            // A variable with a dynamic dimension is registered in randomize(), so its
+            // element table is recorded again at each call, after the code resized it: a
+            // fixed-size array of queues ('q[2:0][$]', selected by an ArraySel) as a queue is
             AstBegin* const initp
-                = getInitp(varp, memberRefp || structSelOrCMeth || foreignStatic, classp);
+                = getInitp(varp,
+                           memberRefp || structSelOrCMeth || foreignStatic
+                               || hasDynamicDim(varp->dtypep()),
+                           classp);
             if (m_nestedAccessp) {
                 AstStmtExpr* const writeVarStmtp = m_nestedAccessp->makeWriteVarStmt(varp, m_genp);
                 addRegistrationStmt(writeVarStmtp, initp);
@@ -1725,12 +1846,42 @@ class ConstraintExprVisitor final : public VNVisitor {
         if (editFormat(nodep)) return;
         editSMT(nodep, nodep->lhsp(), nodep->rhsp(), nodep->thsp());
     }
+    // Edit branchp, a branch of a conditional operator with a state condition, wrapped by its
+    // in-range conditions; return the conditions of its reads through class handles
+    AstNodeExpr* editBranch(AstNodeExpr* branchp) {
+        AstNodeExpr* const outerCondp = std::exchange(m_conditionp, nullptr);
+        const bool bitVector = isBitVectorOperand(branchp);
+        const int width = branchp->width();
+        VNRelinker handle;
+        branchp->unlinkFrBack(&handle);
+        branchp = VN_AS(iterateSubtreeReturnEdits(branchp), NodeExpr);
+        AstNodeExpr* const condp = std::exchange(m_conditionp, outerCondp);
+        if (bitVector) {
+            branchp = wrapWithCond(branchp, condp, width);
+        } else {
+            addCondition(condp);  // Not read here: the condition goes to the enclosing read
+        }
+        handle.relink(branchp);
+        return std::exchange(m_definedp, nullptr);
+    }
     void visit(AstCond* nodep) override {
         if (editFormat(nodep)) return;
         if (!nodep->condp()->user1()) {
             // Do not burden the solver if cond computable: (cond ? "then" : "else")
-            iterate(nodep->thenp());
-            iterate(nodep->elsep());
+            // The condition guards the reads of each branch: their in-range conditions apply
+            // to the branch alone, as do the conditions of their reads through class handles
+            // (see addDefined)
+            AstNodeExpr* const outerDefinedp = std::exchange(m_definedp, nullptr);
+            AstNodeExpr* const thenDefinedp = editBranch(nodep->thenp());
+            AstNodeExpr* const elseDefinedp = editBranch(nodep->elsep());
+            m_definedp = outerDefinedp;
+            if (thenDefinedp || elseDefinedp) {
+                FileLine* const fl = nodep->fileline();
+                addDefined(new AstCond{
+                    fl, nodep->condp()->cloneTree(false),
+                    thenDefinedp ? thenDefinedp : new AstSFormatF{fl, "true", false, nullptr},
+                    elseDefinedp ? elseDefinedp : new AstSFormatF{fl, "true", false, nullptr}});
+            }
             UASSERT_OBJ(
                 nodep->thenp()->isString() && nodep->elsep()->isString(), nodep,
                 "Branches of conditional expression in constraint not converted to strings");
@@ -1900,11 +2051,148 @@ class ConstraintExprVisitor final : public VNVisitor {
             VL_DO_DANGLING(origp->deleteTree(), origp);
         }
     }
-    void renameArrayExpr(AstSFormatF* const newp) const {
-        if (m_structSel) {
-            newp->name("%s.%s");
-            newp->exprsp()->nextp()->name("%x");
+    // IEEE 1800-2023 7.4.5 (7.4.6 in 1800-2017): reading an unpacked array with an
+    // out-of-bounds index gives the element type's default (Table 7-1); for the 2-state
+    // values the solver sees that is 0. 18.5.8.1 keeps this in constraints ("invalid or
+    // out-of-bounds array indices are not automatically eliminated"). Only a leaf
+    // integral element is checked here.
+    static bool isBoundCheckedElem(const AstNodeExpr* selp) {
+        const AstNodeDType* const dtp = selp->dtypep()->skipRefp();
+        return dtp->isIntegralOrPacked() && !VN_IS(dtp, UnpackArrayDType);
+    }
+    // Runtime condition, for an index the solver doesn't choose: index < size. Unsigned,
+    // so a negative index is out of range too. nullptr if always in range.
+    static AstNodeExpr* newInBoundsCondp(AstNodeExpr* indexp, AstNodeExpr* sizep,
+                                         uint32_t staticSize = 0) {
+        FileLine* const fl = indexp->fileline();
+        const int width = indexp->width();
+        if (!sizep) {
+            if (width < 32 && (1ULL << width) <= staticSize) return nullptr;
+            if (width > 64) return nullptr;
+            sizep = new AstConst{fl, AstConst::WidthedValue{}, width, staticSize};
+        } else if (width != sizep->width()) {
+            if (width > 32) {
+                VL_DO_DANGLING(sizep->deleteTree(), sizep);
+                return nullptr;
+            }
+            AstNodeExpr* const extp = new AstExtend{fl, indexp->cloneTreePure(false), 32};
+            extp->dtypeSetUInt32();
+            AstNodeExpr* const ltp = new AstLt{fl, extp, sizep};
+            return ltp;
         }
+        return new AstLt{fl, indexp->cloneTreePure(false), sizep};
+    }
+    // Wrap an element read's SMT text in (ite (bvult IDX SIZE) READ (_ bv0 W)), for an
+    // index the solver chooses or a size it chooses. idxTextp and sizeTextp are SMT
+    // text of the same width.
+    static AstSFormatF* wrapSmtInBounds(AstNodeExpr* readp, AstNodeExpr* idxTextp,
+                                        AstNodeExpr* sizeTextp, int elemWidth) {
+        FileLine* const fl = readp->fileline();
+        VNRelinker handle;
+        readp->unlinkFrBack(&handle);
+        const std::string fmt = "(ite (bvult %s %s) %s (_ bv0 " + std::to_string(elemWidth) + "))";
+        AstSFormatF* const newp = new AstSFormatF{
+            fl, fmt, false, AstNode::addNext(AstNode::addNext(idxTextp, sizeTextp), readp)};
+        newp->user1(true);
+        handle.relink(newp);
+        return newp;
+    }
+    // Solver size variable of a size-constrained queue/dynamic array, if any
+    static AstVar* sizeVarOf(const AstNodeExpr* fromp) {
+        for (const AstNodeExpr* exprp = fromp; exprp;) {
+            if (const AstMemberRef* const refp = VN_CAST(exprp, MemberRef)) {
+                exprp = refp->fromp();
+            } else if (VN_IS(exprp, VarRef)) {
+                break;
+            } else {
+                return nullptr;  // Not a chain buildMemberRefExprp can rebuild
+            }
+        }
+        const AstVar* varp = nullptr;
+        if (const AstMemberRef* const refp = VN_CAST(fromp, MemberRef)) {
+            varp = refp->varp();
+        } else if (const AstVarRef* const refp = VN_CAST(fromp, VarRef)) {
+            varp = refp->varp();
+        }
+        return varp ? VN_CAST(varp->user4p(), Var) : nullptr;
+    }
+    // True if nodep is arr[i] in 'foreach (arr[i])': an element that exists. In the first
+    // pass of a solver-sized array the loop runs over the old size, and a bound check on
+    // the size being chosen would turn the elements past it into 0 and constrain those
+    // 0s (IEEE 1800-2023 18.5.8.1: the loop covers only the elements of the new size).
+    bool isForeachOwnElem(const AstCMethodHard* nodep) const {
+        const AstNodeVarRef* const idxRefp = VN_CAST(nodep->pinsp(), NodeVarRef);
+        if (!idxRefp) return false;
+        const auto it = m_foreachIdxArrays.find(idxRefp->varp());
+        return it != m_foreachIdxArrays.end() && it->second->sameTree(nodep->fromp());
+    }
+    void addCondition(AstNodeExpr* condp) {
+        if (!condp) return;
+        m_conditionp
+            = m_conditionp ? new AstLogAnd{condp->fileline(), m_conditionp, condp} : condp;
+    }
+    // A read through a null class handle is an error: the constraint holding it fails,
+    // unless a guard rules the read out (IEEE 1800-2023 18.5.12). definedp is SMT Bool text,
+    // true if the reads of an operand are defined; an implication or a conditional operator
+    // guards those of its other operands (editSMT), visit(AstConstraintExpr*) requires them.
+    void addDefined(AstNodeExpr* definedp) {
+        if (!definedp) return;
+        m_definedp = m_definedp ? new AstSFormatF{definedp->fileline(), "(and %s %s)", false,
+                                                  AstNode::addNext(m_definedp, definedp)}
+                                : definedp;
+    }
+    // The class handle elemp, an element of an array read through in a member select, is
+    // not null: its read is defined, and so is the read through it. A handle out of range
+    // is null (IEEE 1800-2023 7.4.5), so inBoundsp, the in-range condition, comes first.
+    // The conditions of the handles on the path come first, as they guard its reads.
+    AstNodeExpr* newHandleCondp(AstNodeExpr* inBoundsp, AstNodeExpr* elemp) {
+        FileLine* const fl = elemp->fileline();
+        AstNodeExpr* const condp = newNonNullp(inBoundsp, elemp);
+        AstNodeExpr* const pathCondp = m_conditionp
+                                           ? new AstLogAnd{fl, m_conditionp->cloneTreePure(false),
+                                                           condp->cloneTreePure(false)}
+                                           : condp->cloneTreePure(false);
+        addDefined(new AstCond{fl, pathCondp, new AstSFormatF{fl, "true", false, nullptr},
+                               new AstSFormatF{fl, "false", false, nullptr}});
+        return condp;
+    }
+    // inBoundsp && elemp != null, taking both
+    static AstNodeExpr* newNonNullp(AstNodeExpr* inBoundsp, AstNodeExpr* elemp) {
+        FileLine* const fl = elemp->fileline();
+        AstNodeExpr* const nonNullp = new AstNeq{fl, elemp, new AstConst{fl, AstConst::Null{}}};
+        return inBoundsp ? new AstLogAnd{fl, inBoundsp, nonNullp} : nonNullp;
+    }
+    // Inside a struct or class member select, name the element of a fixed-size array as the
+    // runtime registers it, whatever the width of the index (IEEE 1800-2023 7.4.5 keeps it at
+    // up to 32 bits): "%0x" for a class handle (createWriteVarForClassFields), else
+    // 1 << clog2(clog2(N) + 1) bits for N elements (record_struct_arr in verilated_random.h).
+    // arrDtp is null for an index the solver chooses. A nested access path registers the
+    // name itself with "%0x" of the same index (NestedAccessPath), whatever its width.
+    void renameArrayExpr(AstSFormatF* const newp,
+                         const AstUnpackArrayDType* const arrDtp = nullptr,
+                         bool nestedAccess = false) const {
+        if (!m_structSel) return;
+        newp->name("%s.%s");
+        AstNode* const idxFmtp = newp->exprsp()->nextp();
+        idxFmtp->name(nestedAccess ? "%0x" : "%x");
+        if (!arrDtp || nestedAccess) return;
+        AstSFormatF* const sformatp = VN_CAST(idxFmtp, SFormatF);
+        if (!sformatp || !sformatp->exprsp() || sformatp->exprsp()->nextp()) return;
+        if (VN_IS(arrDtp->subDTypep()->skipRefp(), ClassRefDType)) {
+            sformatp->name("%0x");
+            return;
+        }
+        const auto clog2 = [](uint32_t n) {
+            int bits = 0;
+            while ((1ULL << bits) < n) ++bits;
+            return bits;
+        };
+        const int idxWidth = 1 << clog2(clog2(arrDtp->elementsConst()) + 1);
+        AstNodeExpr* const idxp = sformatp->exprsp();
+        if (idxp->width() == idxWidth) return;
+        VNRelinker handle;
+        idxp->unlinkFrBack(&handle);
+        handle.relink(adjustWidth(idxp->fileline(), idxp, idxWidth, VSigning::UNSIGNED));
     }
     void visit(AstArraySel* nodep) override {
         if (editFormat(nodep)) return;
@@ -1924,7 +2212,7 @@ class ConstraintExprVisitor final : public VNVisitor {
             AstNodeExpr* const bitp = nodep->bitp()->cloneTreePure(false);
             AstNodeExpr* const bitFormatp
                 = indexIsRand ? new AstSFormatF{bitp->fileline(), bitp->name(), false, nullptr}
-                              : new AstSFormatF{bitp->fileline(), "%x", false, bitp};
+                              : new AstSFormatF{bitp->fileline(), "%0x", false, bitp};
             AstSFormatF* const herep
                 = new AstSFormatF{nodep->fileline(), "%s.%s", false, bitFormatp};
             if (AstSel* const selp = VN_CAST(bitp, Sel)) {
@@ -1940,6 +2228,15 @@ class ConstraintExprVisitor final : public VNVisitor {
                 return;
             }
         }
+        // The VarRef at the root of a nested access path ends the path (in editSMT below)
+        const bool nestedAccess = m_nestedAccessp;
+        // Fixed-size array whose out-of-bounds reads must give 0 (see isBoundCheckedElem)
+        const AstUnpackArrayDType* const fixedDtp
+            = VN_CAST(nodep->fromp()->dtypep()->skipRefp(), UnpackArrayDType);
+        const bool boundCheck
+            = fixedDtp && !m_structSel && !nestedAccess && isBoundCheckedElem(nodep);
+        const uint32_t elements = fixedDtp ? fixedDtp->elementsConst() : 0;
+        const int elemWidth = nodep->width();
         if (indexIsRand) {
             // Index depends on rand variable -- keep as SMT symbol.
             // Array index sort is 32-bit, so zero-extend narrower indices.
@@ -1949,20 +2246,57 @@ class ConstraintExprVisitor final : public VNVisitor {
                 extendp->user1(true);
                 indexp = extendp;
             }
+            const int indexWidth = indexp->width();
             handle.relink(indexp);
             AstSFormatF* const newp = editSMT(nodep, nodep->fromp(), indexp);
             renameArrayExpr(newp);
+            if (newp && boundCheck) {
+                AstNodeExpr* const idxTextp
+                    = VN_AS(newp->exprsp()->nextp(), NodeExpr)->cloneTreePure(false);
+                AstNodeExpr* const sizeTextp = new AstSFormatF{
+                    fl,
+                    "(_ bv" + std::to_string(elements) + " " + std::to_string(indexWidth) + ")",
+                    false, nullptr};
+                wrapSmtInBounds(newp, idxTextp, sizeTextp, elemWidth);
+            }
         } else {
             // Index is constant or non-rand -- format as hex literal.
             // Keep a pre-edit clone for the rand_mode hoist below.
             AstNodeExpr* const origp = nodep->cloneTree(false);
+            // The index is known when the constraint is built, so check it then. Inside a
+            // struct or class member select this element is named, not read; the condition
+            // reaches the member's read, which then gives 0 out of range, and the element
+            // name is not used. On a nested access path the element is also registered only
+            // if it exists.
+            const bool memberBoundCheck = fixedDtp && (m_structSel || nestedAccess);
+            AstNodeExpr* boundCondp = (boundCheck || memberBoundCheck)
+                                          ? newInBoundsCondp(nodep->bitp(), nullptr, elements)
+                                          : nullptr;
+            // A class handle read through must also be not null
+            AstNodeExpr* const handlep
+                = memberBoundCheck && VN_IS(nodep->dtypep()->skipRefp(), ClassRefDType)
+                      ? nodep->cloneTreePure(false)
+                      : nullptr;
+            if (boundCondp && nestedAccess) {
+                AstNodeExpr* const inBoundsp = boundCondp->cloneTreePure(false);
+                m_nestedAccessp->addInBounds(
+                    handlep ? newNonNullp(inBoundsp, handlep->cloneTreePure(false)) : inBoundsp);
+            }
             AstNodeExpr* const indexp
                 = new AstSFormatF{fl, "#x%8x", false, nodep->bitp()->unlinkFrBack(&handle)};
             handle.relink(indexp);
             AstSFormatF* const newp = editSMT(nodep, nodep->fromp(), indexp);
-            renameArrayExpr(newp);
+            if (newp) renameArrayExpr(newp, fixedDtp, nestedAccess);
             if (!newp || !hoistRandModeOverSelectAndMember(newp, origp)) {
                 VL_DO_DANGLING(origp->deleteTree(), origp);
+            }
+            if (newp) {
+                // After the conditions of the handles the array is read through, if any
+                if (handlep) boundCondp = newHandleCondp(boundCondp, handlep);
+                addCondition(boundCondp);
+            } else {
+                if (boundCondp) VL_DO_DANGLING(boundCondp->deleteTree(), boundCondp);
+                if (handlep) VL_DO_DANGLING(handlep->deleteTree(), handlep);
             }
         }
     }
@@ -1981,7 +2315,8 @@ class ConstraintExprVisitor final : public VNVisitor {
         return classp && classp->user2p() == varp;
     }
     // Lift a rand_mode Cond above the (select ...) chain of a frozen array element.
-    bool hoistRandModeOverSelectAndMember(AstSFormatF* newp, AstNodeExpr* origp) {
+    bool hoistRandModeOverSelectAndMember(AstSFormatF* newp, AstNodeExpr* origp,
+                                          AstNodeExpr** hoistedpp = nullptr) {
         if (m_deferRandModeHoist) return false;
         // Only for selects yielding a non-array element (full chains)
         if (VN_IS(origp->dtypep()->skipRefp(), UnpackArrayDType)) return false;
@@ -2015,6 +2350,7 @@ class ConstraintExprVisitor final : public VNVisitor {
         hoistp->user1(true);  // Mark as formatted
         newp->replaceWith(hoistp);
         VL_DO_DANGLING(pushDeletep(newp), newp);
+        if (hoistedpp) *hoistedpp = hoistp;
         return true;
     }
     void visit(AstMemberRef* nodep) override {
@@ -2146,8 +2482,25 @@ class ConstraintExprVisitor final : public VNVisitor {
                     "Constraint names of an earlier fold were not taken over");
         AstNodeExpr* newp = nullptr;
         FileLine* const fl = nodep->fileline();
+        // A state condition is a guard of the reads of the branches (see addDefined)
+        AstNodeExpr* outerDefinedp = std::exchange(m_definedp, nullptr);
         AstNodeExpr* const thenp = editSingle(fl, nodep->thensp());
+        AstNodeExpr* const thenDefinedp = std::exchange(m_definedp, nullptr);
         AstNodeExpr* const elsep = editSingle(fl, nodep->elsesp());
+        AstNodeExpr* const elseDefinedp = std::exchange(m_definedp, nullptr);
+        if (nodep->condp()->user1()) {
+            addDefined(thenDefinedp);
+            addDefined(elseDefinedp);
+        } else if (thenDefinedp || elseDefinedp) {
+            addDefined(new AstCond{
+                fl, nodep->condp()->cloneTree(false),
+                thenDefinedp ? thenDefinedp : new AstSFormatF{fl, "true", false, nullptr},
+                elseDefinedp ? elseDefinedp : new AstSFormatF{fl, "true", false, nullptr}});
+        }
+        // The constraint replacing a top-level if requires them, a fold its parent's
+        if (foldOwner) m_foldDefinedp = std::exchange(m_definedp, nullptr);
+        std::swap(m_definedp, outerDefinedp);
+        addDefined(outerDefinedp);
         if (thenp && elsep) {
             newp = new AstCond{fl, nodep->condp()->unlinkFrBack(), thenp, elsep};
         } else if (thenp) {
@@ -2177,6 +2530,21 @@ class ConstraintExprVisitor final : public VNVisitor {
     void visit(AstConstraintForeach* nodep) override {
         // Convert to plain foreach
         FileLine* const fl = nodep->fileline();
+
+        // A 'foreach' over a solver-sized array iterates its elements after the resize
+        // (IEEE 1800-2023 18.5.8.1: the size is solved first), so its constraints are set
+        // up again in the second pass, even if they name no element (the header reads only
+        // its size), as 'soft x == i' does
+        if (const AstNodeVarRef* const refp = VN_CAST(nodep->headerp()->fromp(), NodeVarRef)) {
+            if (refp->varp()->user4p() && m_sizeConstrainedArraysp) {
+                m_sizeConstrainedArraysp->insert(refp->varp());
+            }
+        }
+
+        VL_RESTORER_COPY(m_foreachIdxArrays);
+        if (const AstVar* const varp = VN_CAST(nodep->headerp()->elementsp(), Var)) {
+            m_foreachIdxArrays[varp] = nodep->headerp()->fromp();
+        }
 
         if (!nodep->bodyp()) {
             nodep->unlinkFrBack();
@@ -2438,8 +2806,12 @@ class ConstraintExprVisitor final : public VNVisitor {
         // records, plus the folded names when it replaces an if (see visit(AstConstraintIf*))
         std::set<std::string> vars;
         if (!m_wantSingle) {
+            // Outside a fold too, m_definedp holds the conditions of this constraint's reads
+            // through class handles; inside one, they go to the if (visit(AstConstraintIf*))
+            m_definedp = nullptr;
             if (nodep == m_foldTakerp) {
                 vars.swap(m_constraintVars);
+                std::swap(m_definedp, m_foldDefinedp);
                 m_foldTakerp = nullptr;
             }
             UASSERT_OBJ(m_constraintVars.empty(), nodep,
@@ -2467,6 +2839,12 @@ class ConstraintExprVisitor final : public VNVisitor {
             }
         }
         iterateChildren(nodep);
+        if (m_definedp && !m_wantSingle) {
+            // Fails if a read through a null class handle is not guarded (see addDefined)
+            nodep->exprp(new AstSFormatF{nodep->fileline(), "(__Vbv (and %s (__Vbool %s)))", false,
+                                         AstNode::addNext(std::exchange(m_definedp, nullptr),
+                                                          nodep->exprp()->unlinkFrBack())});
+        }
         if (m_wantSingle) {
             nodep->replaceWith(nodep->exprp()->unlinkFrBack());
             VL_DO_DANGLING(nodep->deleteTree(), nodep);
@@ -2515,8 +2893,11 @@ class ConstraintExprVisitor final : public VNVisitor {
 
         if (nodep->method() == VCMethod::ARRAY_AT) {
             addStringNamePart(nodep->pinsp(), "%x");
+            // A std::randomize() with-clause argument carries no rand qualifier of its own
+            // but is still part of the solve
             const bool indexIsRand = nodep->pinsp()->exists([](const AstNodeVarRef* const vrefp) {
-                return vrefp->varp()->rand().isRandomizable();
+                return vrefp->varp()->rand().isRandomizable()
+                       || vrefp->varp()->isStdRandomizeArg();
             });
             if (nodep->fromp()->user1()) {
                 // Queue/dynamic element: pre-edit clone for the rand_mode hoist, non-rand index
@@ -2561,6 +2942,34 @@ class ConstraintExprVisitor final : public VNVisitor {
                                                        VCMethod::DYN_SIZE}
                                   : nullptr;
                 AstNodeExpr* const originalPinp = nodep->pinsp();
+                // Out-of-bounds reads give 0 (see isBoundCheckedElem). The size is the
+                // solver's size variable when the size is constrained (it is still
+                // being chosen), else the current size.
+                const bool boundCheck
+                    = !m_structSel && !m_nestedAccessp && isBoundCheckedElem(nodep)
+                      && nodep->pinsp()->width() == 32 && !isForeachOwnElem(nodep);
+                AstNodeExpr* sizeVarRefp = nullptr;
+                AstNodeExpr* runSizep = nullptr;  // Current size, if no size variable
+                AstNodeExpr* idxClonep = nullptr;  // Index before formatting, if not rand
+                if (boundCheck) {
+                    if (AstVar* const sizeVarp = sizeVarOf(nodep->fromp())) {
+                        sizeVarRefp = SmtUtil::buildMemberRefExprp(nodep->fromp(), sizeVarp);
+                    } else {
+                        runSizep = new AstCMethodHard{fl, nodep->fromp()->cloneTreePure(false),
+                                                      VCMethod::DYN_SIZE};
+                        runSizep->dtypeSetUInt32();
+                        if (!indexIsRand) idxClonep = nodep->pinsp()->cloneTreePure(false);
+                    }
+                }
+                // A class handle read through must also be not null
+                AstNodeExpr* const handlep
+                    = m_structSel && VN_IS(nodep->dtypep()->skipRefp(), ClassRefDType)
+                          ? nodep->cloneTreePure(false)
+                          : nullptr;
+                if (handlep && m_nestedAccessp) {
+                    m_nestedAccessp->addInBounds(
+                        newNonNullp(nullptr, handlep->cloneTreePure(false)));
+                }
                 iterateChildren(nodep);
                 AstNodeExpr* const pinp = nodep->pinsp()->unlinkFrBack();
                 AstSFormatF* newp;
@@ -2571,22 +2980,41 @@ class ConstraintExprVisitor final : public VNVisitor {
                     AstNodeExpr* const argsp
                         = AstNode::addNext(nodep->fromp()->unlinkFrBack(), pinp);
                     sizep->dtypeSetInt();
-                    AstLogAnd* const condp
+                    AstNodeExpr* condp
                         = new AstLogAnd{fl,
                                         new AstLteS{fl,
                                                     new AstConst{fl, AstConst::WidthedValue{},
                                                                  originalPinp->width(), 0},
                                                     originalPinp->cloneTreePure(false)},
                                         new AstLtS{fl, originalPinp->cloneTreePure(false), sizep}};
+                    if (handlep) condp = newHandleCondp(condp, handlep);
                     m_conditionp = m_conditionp ? new AstLogAnd{fl, m_conditionp, condp} : condp;
                     newp = new AstSFormatF{fl, "%s.%s", false, argsp};
                 } else {
                     newp = createSolverArrDerefp(fl, nodep->fromp()->unlinkFrBack(), pinp);
                 }
+                const int elemWidth = nodep->width();
                 nodep->replaceWith(newp);
                 VL_DO_DANGLING(nodep->deleteTree(), nodep);
-                if (origp && !hoistRandModeOverSelectAndMember(newp, origp)) {
+                AstNodeExpr* readp = newp;
+                AstNodeExpr* const idxTextp
+                    = boundCheck ? VN_AS(newp->exprsp()->nextp(), NodeExpr)->cloneTreePure(false)
+                                 : nullptr;
+                if (origp && !hoistRandModeOverSelectAndMember(newp, origp, &readp)) {
                     VL_DO_DANGLING(origp->deleteTree(), origp);
+                }
+                if (idxClonep) {
+                    // Index known when the constraint is built: check it then
+                    VL_DO_DANGLING(idxTextp->deleteTree(), idxTextp);
+                    addCondition(newInBoundsCondp(idxClonep, runSizep));
+                    VL_DO_DANGLING(idxClonep->deleteTree(), idxClonep);
+                } else if (sizeVarRefp) {
+                    AstNodeExpr* const sizeTextp
+                        = VN_AS(iterateSubtreeReturnEdits(sizeVarRefp), NodeExpr);
+                    wrapSmtInBounds(readp, idxTextp, sizeTextp, elemWidth);
+                } else if (runSizep) {
+                    wrapSmtInBounds(readp, idxTextp, new AstSFormatF{fl, "#x%8x", false, runSizep},
+                                    elemWidth);
                 }
 
             } else if (indexIsRand) {
@@ -3266,7 +3694,7 @@ class SolverSmtLowering final : public V3SolverLowering {
                                                    AstNodeExpr* derefFromp = nullptr) {
         AstNodeExpr* sizeNodeExprp = nullptr;
         if (derefFromp) {
-            sizeNodeExprp = buildMemberRefExprp(derefFromp, sizeVarp);
+            sizeNodeExprp = SmtUtil::buildMemberRefExprp(derefFromp, sizeVarp);
         } else {
             sizeNodeExprp = new AstVarRef{fl, sizeVarp, VAccess::READ};
         }
@@ -3274,27 +3702,6 @@ class SolverSmtLowering final : public V3SolverLowering {
         AstGteS* const sizeGtep = new AstGteS{fl, sizeNodeExprp, new AstConst{fl, 0}};
         sizeGtep->user1(true);
         return new AstConstraintExpr{fl, sizeGtep};
-    }
-    // Returns MemberRef chain, with deepest VarRef being reference to deepestVarp
-    AstNodeExpr* buildMemberRefExprp(AstNodeExpr* exprp, AstVar* deepestVarp) {
-        UASSERT_OBJ(VN_IS(exprp, MemberRef) || VN_IS(exprp, VarRef), exprp,
-                    "Should be MemberRef or VarRef");
-
-        AstNodeExpr* resExprp = nullptr;
-        if (const AstMemberRef* const memberRefp = VN_CAST(exprp, MemberRef)) {
-            resExprp = buildMemberRefExprp(memberRefp->fromp(), nullptr);
-            AstVar* varp = memberRefp->varp();
-            if (deepestVarp) varp = deepestVarp;
-            resExprp = new AstMemberRef{exprp->fileline(), resExprp, varp};
-        } else if (const AstVarRef* const varRefp = VN_CAST(exprp, VarRef)) {
-            AstVar* varp = varRefp->varp();
-            if (deepestVarp) varp = deepestVarp;
-            resExprp = new AstVarRef{exprp->fileline(), VN_AS(varp->user2p(), NodeModule), varp,
-                                     VAccess::READWRITE};
-        }
-
-        resExprp->user1(true);
-        return resExprp;
     }
 
     static void addUpdateRandVarsStmts(AstFunc* const updatep, AstNode* const stmtsp) {
@@ -4370,8 +4777,10 @@ public:
                 // array is inherited; route VarRefs through their declaring
                 // class so V3Scope can resolve them.
                 if (wasCreated) {
-                    AstNodeExpr* const resizeVarRefp = buildMemberRefExprp(rootExprp, arrVarp);
-                    AstNodeExpr* const sizeExprp = buildMemberRefExprp(rootExprp, sizeVarp);
+                    AstNodeExpr* const resizeVarRefp
+                        = SmtUtil::buildMemberRefExprp(rootExprp, arrVarp);
+                    AstNodeExpr* const sizeExprp
+                        = SmtUtil::buildMemberRefExprp(rootExprp, sizeVarp);
                     // Append size >= 0 constraint so ConstraintExprVisitor processes it
                     capturedTreep->addNext(createSizeGteZeroConstraint(fl, sizeVarp, rootExprp));
                     AstCMethodHard* const resizep
@@ -4379,7 +4788,8 @@ public:
                     resizep->dtypep(methodp->findVoidDType());
                     resizeStmtsp = AstNode::addNext(resizeStmtsp, new AstStmtExpr{fl, resizep});
                 }
-                AstNodeExpr* const sizeNodeExprp = buildMemberRefExprp(rootExprp, sizeVarp);
+                AstNodeExpr* const sizeNodeExprp
+                    = SmtUtil::buildMemberRefExprp(rootExprp, sizeVarp);
                 methodp->replaceWith(sizeNodeExprp);
                 VL_DO_DANGLING(methodp->deleteTree(), methodp);
             }

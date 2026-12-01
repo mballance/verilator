@@ -1231,7 +1231,7 @@ Summary:
    :file:`*.mk` files.
 
    Feature may be one of the following: COROUTINES, DEV_ASAN, DEV_GCOV,
-   SYSTEMC, TSAN.
+   DV_SOLVE, DV_SOLVE_DEFAULT, SYSTEMC, TSAN.
 
 .. option:: --getenv <variable>
 
@@ -2082,6 +2082,22 @@ Summary:
    all source files are identical, and all output files exist with newer
    dates. By default, this option is enabled for :vlopt:`--cc` or
    :vlopt:`--sc` modes only.
+
+.. option:: --solver-dvs
+
+   Use the ``dv-solve`` library as the constraint solver back-end for
+   randomization. Requires a Verilator build configured with ``dv-solve``,
+   see :vlopt:`--get-supported DV_SOLVE <--get-supported>`. Cannot be used
+   together with :vlopt:`--solver-smt`. This is the default in a build
+   configured with ``--with-default-solver=dvs``, see
+   :vlopt:`--get-supported DV_SOLVE_DEFAULT <--get-supported>`.
+
+.. option:: --solver-smt
+
+   Use an SMT solver run as a separate process as the constraint solver
+   back-end for randomization, see :option:`VERILATOR_SOLVER`. This is the
+   default, unless Verilator was configured with
+   ``--with-default-solver=dvs``.
 
 .. option:: --stats
 

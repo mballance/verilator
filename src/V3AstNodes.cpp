@@ -4445,6 +4445,8 @@ AstBasicDType* AstTypeTable::findLogicBitDType(FileLine* fl, VBasicDTypeKwd kwd,
 AstQueueDType* AstTypeTable::findQueueIndexDType(FileLine* fl) {
     if (VL_UNLIKELY(!m_queueIndexp)) {
         AstQueueDType* const newp = new AstQueueDType{fl, AstNode::findUInt32DType(), nullptr};
+        // Referenced by the table, so never removed when no node has it (V3Dead)
+        newp->generic(true);
         addTypesp(newp);
         m_queueIndexp = newp;
     }

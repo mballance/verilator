@@ -111,7 +111,9 @@ function automatic logic [7:0] getStruct(logic [3:0] d);
       '{result: "9", index: 7},
       '{result: "0", index: 8}
   };
-  return DIGITS[4'(DIGITS[d].index)].result;
+  // 4'() keeps the longint's sign (IEEE 1800-2023 6.24.1), so 4'(9) is -7, an invalid
+  // index (7.4.5): make it unsigned to index DIGITS[9]
+  return DIGITS[unsigned'(4'(DIGITS[d].index))].result;
 endfunction
 
 function automatic logic [7:0] getType(logic [3:0] d);

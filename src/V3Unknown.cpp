@@ -513,8 +513,10 @@ class UnknownVisitor final : public VNVisitor {
             // Note below has null backp(); the Edit function knows how to deal with that.
             const AstNodeDType* const nodeDtp = nodep->dtypep()->skipRefp();
             if (!lvalue
-                // Making a scalar would break if we're making an array
-                && VN_IS(nodeDtp, BasicDType)) {
+                // Making a scalar would break if we're making an array. A packed struct or
+                // array is a scalar too, so reads the Table 7-1 default (IEEE 1800-2023 7.4.5)
+                && (VN_IS(nodeDtp, BasicDType)
+                    || (nodeDtp->isIntegralOrPacked() && !VN_IS(nodeDtp, UnpackArrayDType)))) {
                 // ARRAYSEL(...) -> COND(LT(bit<maxbit), ARRAYSEL(...), {width{1'bx}})
                 VNRelinker replaceHandle;
                 nodep->unlinkFrBack(&replaceHandle);
@@ -538,6 +540,16 @@ class UnknownVisitor final : public VNVisitor {
                 replaceHandle.relink(newp);
                 // Added X's, tristate them too
                 iterate(newp);
+            } else if (!lvalue && VN_IS(nodeDtp, ClassRefDType)) {
+                // A class handle reads null (IEEE 1800-2023 7.4.5)
+                // ARRAYSEL(...) -> COND(LT(bit<maxbit), ARRAYSEL(...), null)
+                VNRelinker replaceHandle;
+                nodep->unlinkFrBack(&replaceHandle);
+                AstNode* const newp
+                    = new AstCond{nodep->fileline(), condp, nodep,
+                                  new AstConst{nodep->fileline(), AstConst::Null{}}};
+                UINFOTREE(9, newp, "", "_new");
+                replaceHandle.relink(newp);
             } else if (!lvalue) {  // Mid-multidimension read, just use zero
                 // ARRAYSEL(...) -> ARRAYSEL(COND(LT(bit<maxbit), bit, 0))
                 VNRelinker replaceHandle;

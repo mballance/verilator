@@ -19,6 +19,9 @@ test.compile(verilator_flags2=[
 test.execute()
 
 test.file_grep(test.stats, r'Optimizations, Reloops\s+(\d+)', 76)
-test.file_grep(test.stats, r'Optimizations, Reloop iterations\s+(\d+)', 363)
+# Was 363. An unpacked array index is no longer cut to the address bits (IEEE 1800-2023
+# 7.4.5), so its constants keep the index's type, and V3Reloop matches constants that differ
+# only in type ('int' or 'logic signed [31:0]'); the runs now take one more statement
+test.file_grep(test.stats, r'Optimizations, Reloop iterations\s+(\d+)', 364)
 
 test.passes()

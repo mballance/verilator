@@ -23,10 +23,14 @@
 
 #include "verilated_random.h"
 
+#include <algorithm>
 #include <cassert>
+#include <cinttypes>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <streambuf>
 #include <tuple>
@@ -114,6 +118,7 @@ class VlRProcess final : private std::streambuf, public std::iostream {
     char m_readBuf[BUFFER_SIZE];
     char m_writeBuf[BUFFER_SIZE];
 
+    uint64_t m_bytesWritten = 0;  // Bytes sent to the subprocess
     bool m_logTried = false;  // Log file name looked up, at the first start
     std::unique_ptr<std::ofstream> m_logfp;  // Log file stream
     uint64_t m_logLastTime = ~0ULL;  // Last timestamp for logfile
@@ -133,6 +138,7 @@ protected:
             wait_report();
             return traits_type::eof();
         }
+        m_bytesWritten += n;
         if (n == size)
             setp(m_writeBuf, m_writeBuf + sizeof(m_writeBuf));
         else
@@ -158,6 +164,7 @@ protected:
     }
 
 public:
+    uint64_t bytesWritten() const { return m_bytesWritten; }
     explicit VlRProcess(const char* const* const cmd = nullptr)
         : std::streambuf{}
         , std::iostream{this}
@@ -695,9 +702,108 @@ private:
 // Constructed before main(), so nothing here may touch the thread context
 static VlSolverSession s_solverSession;
 
+//======================================================================
+// VlSolverStats
+
+// The statistics of each site and solver, written at exit, when static objects are
+// destroyed, so also after $fatal or a model that is never torn down
+class VlSolverStatsTable final {
+    // TYPES
+    struct Row final {
+        uint64_t calls = 0;
+        uint64_t ok = 0;
+        uint64_t unsat = 0;
+        uint64_t fail = 0;
+        std::chrono::steady_clock::duration total{0};  // Time solving
+        std::chrono::steady_clock::duration max{0};  // Time of the slowest solve
+        VlSolverStats::Size size;  // The largest of each measure
+    };
+    using Key = std::pair<std::string, std::string>;  // Site and solver
+
+    // MEMBERS
+    const std::string m_filename;  // The +verilator+solver+stats+ file
+    const int m_seed;  // The seed of the run
+    VerilatedMutex m_mutex;  // Protects m_rows
+    std::map<Key, Row> m_rows VL_GUARDED_BY(m_mutex);
+
+public:
+    VlSolverStatsTable()
+        : m_filename{Verilated::threadContextp()->solverStatsFilename()}
+        , m_seed{Verilated::threadContextp()->randSeed()} {}
+    ~VlSolverStatsTable() { write(); }
+    static VlSolverStatsTable& instance() VL_MT_SAFE {
+        static VlSolverStatsTable s_table;
+        return s_table;
+    }
+    void record(const std::string& site, const char* solverp, VlSolverStats::Outcome outcome,
+                std::chrono::steady_clock::duration time, const VlSolverStats::Size& size)
+        VL_MT_SAFE_EXCLUDES(m_mutex) {
+        const VerilatedLockGuard lock{m_mutex};
+        Row& row = m_rows[Key{site, solverp}];
+        ++row.calls;
+        (outcome == VlSolverStats::OK      ? row.ok
+         : outcome == VlSolverStats::UNSAT ? row.unsat
+                                           : row.fail)++;
+        row.total += time;
+        row.max = std::max(row.max, time);
+        row.size.objs = std::max(row.size.objs, size.objs);
+        row.size.vars = std::max(row.size.vars, size.vars);
+        row.size.arrays = std::max(row.size.arrays, size.arrays);
+        row.size.cons = std::max(row.size.cons, size.cons);
+        row.size.bytes = std::max(row.size.bytes, size.bytes);
+    }
+    // Write a row per site, the slowest in total first
+    void write() VL_MT_SAFE_EXCLUDES(m_mutex) {
+        const VerilatedLockGuard lock{m_mutex};
+        FILE* const fp = std::fopen(m_filename.c_str(), "w");
+        if (VL_UNLIKELY(!fp)) {
+            std::fprintf(stderr, "%%Warning: Can't write '%s'\n", m_filename.c_str());
+            return;
+        }
+        std::vector<std::pair<const Key*, const Row*>> rows;
+        int siteWidth = 4;
+        for (const auto& it : m_rows) {
+            rows.emplace_back(&it.first, &it.second);
+            siteWidth = std::max(siteWidth, static_cast<int>(it.first.first.size()));
+        }
+        std::stable_sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+            return a.second->total > b.second->total;
+        });
+        const auto ms = [](std::chrono::steady_clock::duration time) {
+            return std::chrono::duration<double, std::milli>(time).count();
+        };
+        std::fprintf(fp, "# Verilator solver statistics: %s %s, seed %d\n",
+                     Verilated::productName(), Verilated::productVersion(), m_seed);
+        std::fprintf(fp, "# Times are of the solver calls; sizes the largest at the site\n");
+        std::fprintf(fp, "# %-*s %-6s %8s %8s %8s %8s %12s %10s %5s %6s %6s %6s %8s\n",
+                     siteWidth - 2, "site", "solver", "calls", "ok", "unsat", "fail", "total_ms",
+                     "max_ms", "objs", "vars", "arrays", "cons", "bytes");
+        for (const auto& it : rows) {
+            const Row& row = *it.second;
+            std::fprintf(fp,
+                         "%-*s %-6s %8" PRIu64 " %8" PRIu64 " %8" PRIu64 " %8" PRIu64
+                         " %12.3f %10.3f %5u %6u %6u %6u %8" PRIu64 "\n",
+                         siteWidth, it.first->first.c_str(), it.first->second.c_str(), row.calls,
+                         row.ok, row.unsat, row.fail, ms(row.total), ms(row.max), row.size.objs,
+                         row.size.vars, row.size.arrays, row.size.cons, row.size.bytes);
+        }
+        std::fclose(fp);
+    }
+};
+
+bool VlSolverStats::enabled() VL_MT_SAFE {
+    static const bool s_enabled = !Verilated::threadContextp()->solverStatsFilename().empty();
+    return s_enabled;
+}
+
+void VlSolverStats::record(const std::string& site, const char* solverp, Outcome outcome,
+                           TimePoint start, const Size& size) VL_MT_SAFE {
+    VlSolverStatsTable::instance().record(site, solverp, outcome, now() - start, size);
+}
+
 // One solver transaction; the caller holds the session mutex
 class VlSolverTxn final {
-    VlSolverSession& m_sess;
+    VlSolverSession& m_sess;  // Session the transaction runs in
     const bool m_ok;  // Session transaction began successfully
 
 public:
@@ -988,6 +1094,14 @@ bool VlRandomizer::nextRandomize(VlRNGReseeds& rngr, bool checkOnly) {
     if (checkOnly && m_vars.empty() && m_constraints.empty()) return true;
     VlSolverSession& sess = s_solverSession;
     const VerilatedLockGuard lock{sess.m_mutex};
+    const bool stats = VlSolverStats::enabled();
+    VlSolverStats::TimePoint start;
+    uint64_t bytesBefore = 0;
+    if (VL_UNLIKELY(stats)) {
+        start = VlSolverStats::now();
+        bytesBefore = sess.m_proc.bytesWritten();
+        m_statsUnsat = false;
+    }
     m_checkOnly = checkOnly;
     const std::vector<std::string> uniqueExprs = buildUniqueExprs();
 
@@ -1014,7 +1128,28 @@ bool VlRandomizer::nextRandomize(VlRNGReseeds& rngr, bool checkOnly) {
     }
     m_ug2.rngReseeds = rngr.reseeds();
     m_checkOnly = false;
+    if (VL_UNLIKELY(stats)) recordStats(result, start, sess.m_proc.bytesWritten() - bytesBefore);
     return result;
+}
+
+void VlRandomizer::recordStats(bool result, VlSolverStats::TimePoint start, uint64_t bytes) const {
+    // The randomizer has no site of its own: its first constraint stands for it
+    std::string site = "(unconstrained)";
+    if (!m_constraints_line.empty()) {
+        const std::string& line = m_constraints_line[0];
+        site = line.substr(0, line.find("   "));
+    }
+    VlSolverStats::Size size;
+    size.vars = static_cast<uint32_t>(m_vars.size());
+    for (const auto& var : m_vars) {
+        if (var.second->dimension() > 0) ++size.arrays;
+    }
+    size.cons = static_cast<uint32_t>(m_constraints.size() + m_softConstraints.size());
+    size.bytes = bytes;
+    const VlSolverStats::Outcome outcome = result         ? VlSolverStats::OK
+                                           : m_statsUnsat ? VlSolverStats::UNSAT
+                                                          : VlSolverStats::FAIL;
+    VlSolverStats::record(site, "smt", outcome, start, size);
 }
 
 std::vector<std::string> VlRandomizer::buildUniqueExprs() const {
@@ -1132,6 +1267,7 @@ bool VlRandomizer::nextFlat(VlRNG& rngr, VlSolverSession& sess,
 
         if (status != VlSolverStatus::SAT) {
             if (status != VlSolverStatus::UNSAT) return false;
+            m_statsUnsat = true;
             os << "(reset)\n";
             // If randc vars have used values, this may be cycle exhaustion - retry
             if (hasRandc && !m_randcUsedValues.empty() && attempt == 0) {
@@ -1934,7 +2070,10 @@ bool VlRandomizer::solvePhases(VlRNG& rngr, VlSolverSession& sess,
         const VlSolverStatus status = sess.readStatus();
         if (status != VlSolverStatus::SAT) {
             // Only exhausted randc values are worth a retry; a lost solver is not
-            if (status == VlSolverStatus::UNSAT) exhaustedr = !m_randcUsedValues.empty();
+            if (status == VlSolverStatus::UNSAT) {
+                exhaustedr = !m_randcUsedValues.empty();
+                m_statsUnsat = true;
+            }
             return false;
         }
 
