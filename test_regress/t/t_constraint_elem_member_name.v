@@ -19,6 +19,8 @@
 `define checkd(gotv,expv) do if ((gotv) !== (expv)) begin $write("%%Error: %s:%0d:  got=%0d exp=%0d\n", `__FILE__,`__LINE__, (gotv), (expv)); `stop; end while(0);
 // verilog_format: on
 
+int randomize_result;
+
 typedef struct {rand int x;} s_t;
 
 class Item;
@@ -77,29 +79,36 @@ module t;
     automatic QueueCopy q1 = new;
     automatic QueueCopy q2;
 
-    `checkd(s16.randomize(), 1);
+    randomize_result = s16.randomize();
+    `checkd(randomize_result, 1);
     foreach (s16.s[i]) `checkd(s16.s[i].x, i + 100);
 
-    `checkd(h32.randomize(), 1);
+    randomize_result = h32.randomize();
+    `checkd(randomize_result, 1);
     `checkd(h32.it[20].v, 5);
     for (int i = 1; i < 32; i++) if (h32.it[i].v <= h32.it[i-1].v) `stop;
 
     oor.k = 2;
-    `checkd(oor.randomize(), 1);
+    randomize_result = oor.randomize();
+    `checkd(randomize_result, 1);
     `checkd(oor.y, 3);
     oor.k = 7;
-    `checkd(oor.randomize(), 1);
+    randomize_result = oor.randomize();
+    `checkd(randomize_result, 1);
     `checkd(oor.y, 0);
     oor.k = -1;
-    `checkd(oor.randomize(), 1);
+    randomize_result = oor.randomize();
+    `checkd(randomize_result, 1);
     `checkd(oor.y, 0);
 
-    `checkd(q1.randomize(), 1);
+    randomize_result = q1.randomize();
+    `checkd(randomize_result, 1);
     q2 = new q1;
     q2.q[0].x = 0;
     q2.q[1].x = 0;
     q2.a[3].x = 0;
-    `checkd(q2.randomize(), 1);
+    randomize_result = q2.randomize();
+    `checkd(randomize_result, 1);
     `checkd(q2.q[0].x, 7);
     `checkd(q2.q[1].x, 8);
     `checkd(q2.a[3].x, 33);

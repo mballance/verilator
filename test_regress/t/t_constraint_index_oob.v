@@ -15,6 +15,8 @@
 `define checkd(gotv,expv) do if ((gotv) !== (expv)) begin $write("%%Error: %s:%0d:  got=%0d exp=%0d (%s !== %s)\n", `__FILE__,`__LINE__, (gotv), (expv), `"gotv`", `"expv`"); `stop; end while(0);
 // verilog_format: on
 
+int randomize_result;
+
 class Fixed;
   rand int a[4];  // Power of 2
   rand int b[5];  // Not a power of 2
@@ -93,29 +95,35 @@ module t;
     du.d = new[4];
     q = new;
     repeat (3) begin
-      `checkd(f.randomize(), 1);
+      randomize_result = f.randomize();
+      `checkd(randomize_result, 1);
       `checkd(f.a[3], 100);
       `checkd(f.a[0], 7);
       `checkd(f.b[4], 100);
       `checkd(f.b[0], 9);
 
-      `checkd(fn.randomize(), 1);
+      randomize_result = fn.randomize();
+      `checkd(randomize_result, 1);
       `checkd(fn.a[0], 100);
 
-      `checkd(fr.randomize(), 1);
+      randomize_result = fr.randomize();
+      `checkd(randomize_result, 1);
       `checkd(fr.k, 5);
       `checkd(fr.x, 1);
 
-      `checkd(d.randomize(), 1);
+      randomize_result = d.randomize();
+      `checkd(randomize_result, 1);
       `checkd(d.d.size(), 4);
       `checkd(d.d[3], 100);
 
-      `checkd(du.randomize(), 1);
+      randomize_result = du.randomize();
+      `checkd(randomize_result, 1);
       `checkd(du.d.size(), 4);
       `checkd(du.d[3], 23);
       `checkd(du.x, 1);
 
-      `checkd(q.randomize(), 1);
+      randomize_result = q.randomize();
+      `checkd(randomize_result, 1);
       `checkd(q.q.size(), 3);
       `checkd(q.q[2], 100);
     end

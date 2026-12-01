@@ -12,6 +12,8 @@
 `define checkd(gotv,expv) do if ((gotv) !== (expv)) begin $write("%%Error: %s:%0d:  got=%0d exp=%0d\n", `__FILE__,`__LINE__, (gotv), (expv)); `stop; end while(0);
 // verilog_format: on
 
+int randomize_result;
+
 class Item;
   randc bit [1:0] c;
   rand bit [3:0] other;
@@ -48,7 +50,8 @@ module t;
       seen0 = 0;
       seen1 = 0;
       repeat (3) begin
-        `checkd(h.randomize(), 1);
+        randomize_result = h.randomize();
+        `checkd(randomize_result, 1);
         if (h.a.c >= 3 || h.items[0].c == 2 || h.items[1].c == 2) $stop;
         `checkd(seen_a[h.a.c], 0);
         `checkd(seen0[h.items[0].c], 0);
@@ -65,7 +68,8 @@ module t;
     h.a.c.rand_mode(0);
     h.a.c = 1;
     repeat (4) begin
-      `checkd(h.randomize(), 1);
+      randomize_result = h.randomize();
+      `checkd(randomize_result, 1);
       `checkd(h.a.c, 1);
     end
     $write("*-* All Finished *-*\n");

@@ -652,7 +652,7 @@ struct VlDvsNest final {
 template <typename T_Value, typename T_Sub, bool N_Desc = false>
 struct VlDvsNestDim;
 template <typename T_Elem, std::size_t N_MaxSize, typename T_Sub, bool N_Desc>
-struct VlDvsNestDim<VlQueue<T_Elem, N_MaxSize>, T_Sub, N_Desc> {
+struct VlDvsNestDim<VlQueue<T_Elem, N_MaxSize>, T_Sub, N_Desc> VL_NOT_FINAL {
     using Value = VlQueue<T_Elem, N_MaxSize>;
     using Sub = T_Sub;
     using Leaf = typename Sub::Leaf;
@@ -695,7 +695,7 @@ struct VlDvsNestDim<VlQueue<T_Elem, N_MaxSize>, T_Sub, N_Desc> {
     static void resize(Value& value, std::size_t rows) { value.resize(rows); }
 };
 template <typename T_Elem, std::size_t N_Depth, typename T_Sub, bool N_Desc>
-struct VlDvsNestDim<VlUnpacked<T_Elem, N_Depth>, T_Sub, N_Desc> {
+struct VlDvsNestDim<VlUnpacked<T_Elem, N_Depth>, T_Sub, N_Desc> VL_NOT_FINAL {
     using Value = VlUnpacked<T_Elem, N_Depth>;
     using Sub = T_Sub;
     using Leaf = typename Sub::Leaf;
@@ -782,6 +782,12 @@ struct VlDvsNestElem<VlUnpacked<T_Elem, N_Depth>> final {
 /// N_Desc its descending dimensions (VlDvsNest)
 template <typename T_Value, uint64_t N_Desc, typename... T_Vias>
 struct VlDvsNestPath;
+// The last dimension: no member left to go through
+template <typename T_Value, uint64_t N_Desc>
+struct VlDvsNestPath<T_Value, N_Desc> final {
+    using Traits = VlDvsNest<T_Value, N_Desc>;
+    static void init() {}
+};
 template <typename T_Elem, uint64_t N_Desc, typename T_Via, typename... T_Rest>
 struct VlDvsNestStep final {
     using Member =
@@ -798,11 +804,6 @@ struct VlDvsNestStep<T_Elem, N_Desc, VlDvsNoVia, T_Rest...> final {
     using Next = VlDvsNestPath<T_Elem, N_Desc, T_Rest...>;
     using Traits = typename Next::Traits;
     static void init(const VlDvsNoVia&, const T_Rest&... rest) { Next::init(rest...); }
-};
-template <typename T_Value, uint64_t N_Desc>
-struct VlDvsNestPath<T_Value, N_Desc> final {
-    using Traits = VlDvsNest<T_Value, N_Desc>;
-    static void init() {}
 };
 template <typename T_Value, uint64_t N_Desc, typename T_Via, typename... T_Rest>
 struct VlDvsNestPath<T_Value, N_Desc, T_Via, T_Rest...> final {

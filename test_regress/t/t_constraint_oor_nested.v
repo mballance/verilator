@@ -20,6 +20,8 @@
 `define checkd(gotv,expv) do if ((gotv) !== (expv)) begin $write("%%Error: %s:%0d:  got=%0d exp=%0d\n", `__FILE__,`__LINE__, (gotv), (expv)); `stop; end while(0);
 // verilog_format: on
 
+int randomize_result;
+
 class Inner;
   rand int m_x;
 endclass
@@ -115,7 +117,8 @@ module t;
     automatic OwnQ ownq = new;
 
     g.k = 1;
-    `checkd(g.randomize(), 1);
+    randomize_result = g.randomize();
+    `checkd(randomize_result, 1);
     `checkd(g.m_mid.m_arr[1].m_x, 5);
     if (g.m_mid.m_arr[0].m_x >= g.m_mid.m_arr[1].m_x) `stop;
     if (g.m_mid.m_arr[1].m_x >= g.m_mid.m_arr[2].m_x) `stop;
@@ -124,85 +127,105 @@ module t;
     // Out of range: a read through a null handle, so randomize() fails and
     // leaves y as it was
     g.k = 3;
-    `checkd(g.randomize(), 0);
+    randomize_result = g.randomize();
+    `checkd(randomize_result, 0);
     `checkd(g.y, 5);
     g.k = -1;
-    `checkd(g.randomize(), 0);
+    randomize_result = g.randomize();
+    `checkd(randomize_result, 0);
     `checkd(g.y, 5);
     // A null element in range
     g.k = 2;
     g.m_mid.m_arr[2] = null;
-    `checkd(g.randomize(), 0);
+    randomize_result = g.randomize();
+    `checkd(randomize_result, 0);
     `checkd(g.y, 5);
     g.m_mid.m_arr[2] = new;
-    `checkd(g.randomize(), 1);
+    randomize_result = g.randomize();
+    `checkd(randomize_result, 1);
     `checkd(g.y, g.m_mid.m_arr[2].m_x);
 
     gd.k = 1;
-    `checkd(gd.randomize(), 1);
+    randomize_result = gd.randomize();
+    `checkd(randomize_result, 1);
     `checkd(gd.y, gd.m_mid.m_arr[1].m_x);
     `checkd(gd.z, gd.m_mid.m_arr[1].m_x + 1);
     gd.k = 3;
-    `checkd(gd.randomize(), 1);
+    randomize_result = gd.randomize();
+    `checkd(randomize_result, 1);
     `checkd(gd.y, 77);
     `checkd(gd.z, 78);
     gd.k = -1;
-    `checkd(gd.randomize(), 1);
+    randomize_result = gd.randomize();
+    `checkd(randomize_result, 1);
     `checkd(gd.y, 77);
     `checkd(gd.z, 78);
     gd.k = 0;
     gd.m_mid.m_arr[0] = null;
-    `checkd(gd.randomize(), 1);
+    randomize_result = gd.randomize();
+    `checkd(randomize_result, 1);
     `checkd(gd.y, 77);
     `checkd(gd.z, 78);
 `endif
 
     own.k = 2;
-    `checkd(own.randomize(), 1);
+    randomize_result = own.randomize();
+    `checkd(randomize_result, 1);
     `checkd(own.y, own.m_arr[2].m_x);
     own.y = 42;
     own.k = 3;
-    `checkd(own.randomize(), 0);
+    randomize_result = own.randomize();
+    `checkd(randomize_result, 0);
     `checkd(own.y, 42);
     own.k = -1;
-    `checkd(own.randomize(), 0);
+    randomize_result = own.randomize();
+    `checkd(randomize_result, 0);
     `checkd(own.y, 42);
     own.k = 1;
     own.m_arr[1] = null;
-    `checkd(own.randomize(), 0);
+    randomize_result = own.randomize();
+    `checkd(randomize_result, 0);
     `checkd(own.y, 42);
 
     ownq.k = 2;
-    `checkd(ownq.randomize(), 1);
+    randomize_result = ownq.randomize();
+    `checkd(randomize_result, 1);
     `checkd(ownq.y, ownq.m_q[2].m_x);
     ownq.y = 42;
     ownq.k = 3;
-    `checkd(ownq.randomize(), 0);
+    randomize_result = ownq.randomize();
+    `checkd(randomize_result, 0);
     `checkd(ownq.y, 42);
     ownq.k = 0;
     ownq.m_q[0] = null;
-    `checkd(ownq.randomize(), 0);
+    randomize_result = ownq.randomize();
+    `checkd(randomize_result, 0);
     `checkd(ownq.y, 42);
 
     sa.k = 2;
     sa.j = 3;
-    `checkd(sa.randomize(), 1);
+    randomize_result = sa.randomize();
+    `checkd(randomize_result, 1);
     `checkd(sa.s[2].arr[3], 24);
     `checkd(sa.y, 24);
     sa.k = 3;
     sa.j = 1;
-    `checkd(sa.randomize(), 1);
+    randomize_result = sa.randomize();
+    `checkd(randomize_result, 1);
     `checkd(sa.y, 0);
     sa.k = -1;
-    `checkd(sa.randomize(), 1);
+    randomize_result = sa.randomize();
+    `checkd(randomize_result, 1);
     `checkd(sa.y, 0);
     sa.k = 1;
     sa.j = 4;
-    `checkd(sa.randomize(), 1);
+    randomize_result = sa.randomize();
+    `checkd(randomize_result, 1);
     `checkd(sa.y, 0);
     sa.k = 5;
     sa.j = 9;
-    `checkd(sa.randomize(), 1);
+    randomize_result = sa.randomize();
+    `checkd(randomize_result, 1);
     `checkd(sa.y, 0);
 
     $write("*-* All Finished *-*\n");

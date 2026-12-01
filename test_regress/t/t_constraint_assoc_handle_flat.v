@@ -81,11 +81,13 @@ class Guarded;
 endclass
 
 module t;
+  int randomize_result;
   initial begin
     automatic Top t = new;
     automatic Guarded g = new;
     repeat (5) begin
-      `checkd(t.randomize(), 1);
+      randomize_result = t.randomize();
+      `checkd(randomize_result, 1);
       `checkd(t.holder.by_name["b"].v, 17);
       `checkd(t.holder.by_name["a"].v, 18);
       foreach (t.mids[i]) begin
@@ -103,19 +105,22 @@ module t;
     t.key = "a";
     t.pick = 0;
     void'(t.c_lit.constraint_mode(0));
-    `checkd(t.randomize(), 1);
+    randomize_result = t.randomize();
+    `checkd(randomize_result, 1);
     `checkd(t.holder.by_name["a"].v, 17);
     `checkd(t.holder.q[0].w, 7);
     // An element added is iterated
     t.mids[9] = new(1);
-    `checkd(t.randomize(), 1);
+    randomize_result = t.randomize();
+    `checkd(randomize_result, 1);
     `checkd(t.mids[9].one.v, 27);
     `checkd(t.mids[9].q[0].v, 90);
 
     g.m[3] = new;
     g.m[4] = null;
     g.m[6] = new;
-    `checkd(g.randomize(), 1);
+    randomize_result = g.randomize();
+    `checkd(randomize_result, 1);
     `checkd(g.m[3].v, 3);
     `checkd(g.m[6].v, 6);
     `checkd(g.count, 3);

@@ -784,7 +784,7 @@ void VlSolverStats::record(const std::string& site, const char* solverp, Outcome
 
 // One solver transaction; the caller holds the session mutex
 class VlSolverTxn final {
-    VlSolverSession& m_sess;
+    VlSolverSession& m_sess;  // Session the transaction runs in
     const bool m_ok;  // Session transaction began successfully
 
 public:

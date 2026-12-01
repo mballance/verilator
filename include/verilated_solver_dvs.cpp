@@ -183,8 +183,8 @@ public:
     };
     // A site: its problem, and the handle of the model solving it
     struct Site final {
-        VlDvsProblem m_problem;
-        Handle m_handle;
+        VlDvsProblem m_problem;  // The site's problem, parsed from its text
+        Handle m_handle;  // Handle of the model solving m_problem
         explicit Site(const char* text)
             : m_problem{text}
             , m_handle{m_problem.newHandlep()} {
@@ -209,7 +209,7 @@ private:
             std::string result;
             const EData* const wordsp = static_cast<const EData*>(ref.addr);
             for (int i = VL_WORDS_I(ref.width); i-- > 0;) {
-                std::snprintf(buf, sizeof(buf), "%08" PRIx32, wordsp[i]);
+                VL_SNPRINTF(buf, sizeof(buf), "%08" PRIx32, wordsp[i]);
                 result += buf;
             }
             return result;
@@ -224,7 +224,7 @@ private:
         } else {
             value = *static_cast<const QData*>(ref.addr);
         }
-        std::snprintf(buf, sizeof(buf), "%" PRIx64, value);
+        VL_SNPRINTF(buf, sizeof(buf), "%" PRIx64, value);
         return buf;
     }
 
