@@ -1449,11 +1449,10 @@ class ConstraintExprVisitor final : public VNVisitor {
             // A variable with a dynamic dimension is registered in randomize(), so its
             // element table is recorded again at each call, after the code resized it: a
             // fixed-size array of queues ('q[2:0][$]', selected by an ArraySel) as a queue is
-            AstBegin* const initp
-                = getInitp(varp,
-                           memberRefp || structSelOrCMeth || foreignStatic
-                               || hasDynamicDim(varp->dtypep()),
-                           classp);
+            AstBegin* const initp = getInitp(varp,
+                                             memberRefp || structSelOrCMeth || foreignStatic
+                                                 || hasDynamicDim(varp->dtypep()),
+                                             classp);
             if (m_nestedAccessp) {
                 AstStmtExpr* const writeVarStmtp = m_nestedAccessp->makeWriteVarStmt(varp, m_genp);
                 addRegistrationStmt(writeVarStmtp, initp);
